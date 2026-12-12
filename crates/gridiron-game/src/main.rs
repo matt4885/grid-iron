@@ -4,9 +4,11 @@ mod audio;
 mod ball;
 mod camera;
 mod field;
+mod grass;
 mod hud;
 mod input;
 mod kicking;
+mod midfield;
 mod officials;
 mod officiating;
 mod play;
@@ -97,6 +99,7 @@ mod tests {
         app.add_plugins((
             MinimalPlugins,
             StatesPlugin,
+            bevy::diagnostic::DiagnosticsPlugin,
             AssetPlugin::default(),
             GizmoPlugin,
             PhysicsPlugins::default(),
@@ -132,6 +135,8 @@ mod tests {
         ));
 
         app.world_mut().spawn(CursorOptions::default());
+        app.finish();
+        app.cleanup();
 
         // 1. Tick MatchSetup
         app.update();
@@ -233,6 +238,212 @@ mod tests {
         );
 
         app.world_mut().write_message(crate::play::ResetFormationMessage);
+        app.update();
+
+        // 6. Verify single-team defense lock, CPU pre-snap cadence (no instant snap!), & First-Person rig hiding!
+        app.world_mut().resource_mut::<crate::field::MatchState>().rules =
+            GameRulesState::scrimmage_at(TeamSide::Away, 35.0);
+        app.world_mut()
+            .resource_mut::<NextState<PlayPhase>>()
+            .set(PlayPhase::PreSnap);
+        app.update();
+        app.update();
+
+        let ctrl_e = app
+            .world()
+            .resource::<crate::player::ControlState>()
+            .controlled
+            .expect("user should control a Home defender when Away has possession");
+        let ctrl_player = app
+            .world()
+            .get::<crate::player::FootballPlayer>(ctrl_e)
+            .expect("controlled entity should be a FootballPlayer");
+        assert_eq!(
+            ctrl_player.team,
+            TeamSide::Home,
+            "User locked to Home must stay on Home (Defense) when Away has possession"
+        );
+        assert!(
+            !ctrl_player.name.is_empty() && ctrl_player.overall >= 70,
+            "Spawned players must receive real PGFL names and overall ratings"
+        );
+        assert_eq!(
+            *app.world().resource::<State<PlayPhase>>().get(),
+            PlayPhase::PreSnap,
+            "CPU offense must NOT snap immediately on frame 0 while defender is getting set"
+        );
+        assert!(
+            app.world()
+                .resource::<crate::play::CpuCoordinatorState>()
+                .snap_timer
+                > 3.0,
+            "CPU offense should give the human defender a full pre-snap cadence window"
+        );
+
+        // Switch into First-Person and verify the controlled player's rig hides cleanly
+        app.world_mut().resource_mut::<crate::camera::CameraRig>().mode =
+            crate::camera::CameraMode::FirstPerson;
+        app.update();
+        let ctrl_rig_vis = app
+            .world_mut()
+            .query::<(&crate::player::mesh::FirstPersonPlayerRig, &Visibility)>()
+            .iter(app.world())
+            .find(|(rig, _)| rig.owner == ctrl_e)
+            .map(|(_, vis)| *vis)
+            .expect("controlled player should have a FirstPersonPlayerRig child");
+        assert_eq!(
+            ctrl_rig_vis,
+            Visibility::Hidden,
+            "Controlled player's rig must hide in First-Person mode so eyes/helmet never clip"
+        );
+
+        // Switch back to Third-Person and verify rig immediately reappears
+        app.world_mut().resource_mut::<crate::camera::CameraRig>().mode =
+            crate::camera::CameraMode::ThirdPerson;
+        app.update();
+        let ctrl_rig_vis_3p = app
+            .world_mut()
+            .query::<(&crate::player::mesh::FirstPersonPlayerRig, &Visibility)>()
+            .iter(app.world())
+            .find(|(rig, _)| rig.owner == ctrl_e)
+            .map(|(_, vis)| *vis)
+            .unwrap();
+        assert_eq!(
+            ctrl_rig_vis_3p,
+            Visibility::Inherited,
+            "Controlled player's rig must restore in Third-Person mode"
+        );
+
+        // 7. Exercise PlayCall huddle (3rd-Person huddle dock + 1st-Person QB Wrist Coach!) -> Break Huddle -> PreSnap!
+        app.world_mut().resource_mut::<crate::field::MatchState>().rules =
+            GameRulesState::scrimmage_at(TeamSide::Home, 35.0);
+        app.world_mut().resource_mut::<crate::camera::CameraRig>().mode =
+            crate::camera::CameraMode::ThirdPerson;
+        app.world_mut()
+            .resource_mut::<NextState<PlayPhase>>()
+            .set(PlayPhase::PlayCall);
+        app.update();
+        app.update();
+
+        // In 3rd Person PlayCall: 22 players spawned in huddle, dock UI active, 3D wrist arm hidden
+        let huddle_count = app
+            .world_mut()
+            .query::<&crate::player::FootballPlayer>()
+            .iter(app.world())
+            .count();
+        assert_eq!(huddle_count, 22, "PlayCall must spawn all 22 players into their huddles");
+        let is_fp_ui_3p = app
+            .world_mut()
+            .query::<&crate::hud::playbook_ui::PlayCallUiRoot>()
+            .single(app.world())
+            .expect("PlayCall UI root should spawn in 3rd Person")
+            .layout_is_first_person;
+        assert!(!is_fp_ui_3p, "3rd Person PlayCall should use the huddle dock layout");
+        let wrist_arm_vis_3p = *app
+            .world_mut()
+            .query_filtered::<&Visibility, With<crate::camera::FirstPersonWristCoachRig>>()
+            .single(app.world())
+            .unwrap();
+        assert_eq!(wrist_arm_vis_3p, Visibility::Hidden);
+
+        // Switch to First-Person right inside the huddle -> QB Wrist Coach UI + 3D forearm appear!
+        app.world_mut().resource_mut::<crate::camera::CameraRig>().mode =
+            crate::camera::CameraMode::FirstPerson;
+        app.update();
+        app.update();
+        let is_fp_ui_1p = app
+            .world_mut()
+            .query::<&crate::hud::playbook_ui::PlayCallUiRoot>()
+            .single(app.world())
+            .expect("PlayCall UI root should rebuild for First-Person Wrist Coach")
+            .layout_is_first_person;
+        assert!(is_fp_ui_1p, "First-Person PlayCall should display the QB Wrist Coach layout");
+        let wrist_arm_vis_1p = *app
+            .world_mut()
+            .query_filtered::<&Visibility, With<crate::camera::FirstPersonWristCoachRig>>()
+            .single(app.world())
+            .unwrap();
+        assert_eq!(
+            wrist_arm_vis_1p,
+            Visibility::Inherited,
+            "3D QB forearm + wrist coach rig must be visible in First-Person PlayCall"
+        );
+
+        // Select play & break the huddle -> players receive HuddleBreakTarget and jog to positions!
+        app.world_mut()
+            .resource_mut::<crate::play::HuddleBreakState>()
+            .pending_break_from_huddle = true;
+        app.world_mut()
+            .resource_mut::<NextState<PlayPhase>>()
+            .set(PlayPhase::PreSnap);
+        app.update();
+        app.update();
+        assert!(
+            app.world()
+                .resource::<crate::play::HuddleBreakState>()
+                .active,
+            "Selecting a play from the huddle must start the break-the-huddle jog to formation"
+        );
+        let break_targets: Vec<(Entity, bool)> = app
+            .world_mut()
+            .query::<(Entity, &crate::player::HuddleBreakTarget)>()
+            .iter(app.world())
+            .map(|(e, bt)| (e, bt.user_controlled))
+            .collect();
+        assert_eq!(break_targets.len(), 22, "All 22 players must have huddle break targets");
+        let ctrl_e_huddle = app
+            .world()
+            .resource::<crate::player::ControlState>()
+            .controlled
+            .expect("QB must be controlled when breaking the huddle");
+        assert!(
+            break_targets
+                .iter()
+                .any(|&(e, user_ctrl)| e == ctrl_e_huddle && user_ctrl),
+            "Human-controlled player must walk manually (user_controlled = true)"
+        );
+        assert_eq!(
+            break_targets.iter().filter(|&&(_, uc)| !uc).count(),
+            21,
+            "All 21 AI players must jog automatically to their spots"
+        );
+
+        // Verify the human player is NOT auto-moved when no WASD input is pressed
+        let qb_pos_before = app
+            .world()
+            .get::<Transform>(ctrl_e_huddle)
+            .unwrap()
+            .translation;
+        for _ in 0..4 {
+            app.update();
+        }
+        let qb_pos_after = app
+            .world()
+            .get::<Transform>(ctrl_e_huddle)
+            .unwrap()
+            .translation;
+        assert!(
+            qb_pos_before.distance(qb_pos_after) < 0.05,
+            "Human-controlled player must NOT be moved automatically after breaking the huddle"
+        );
+
+        // Skip-to-set settles everyone cleanly onto their marks
+        app.world_mut()
+            .write_message(crate::play::SkipHuddleBreakMessage);
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<crate::play::HuddleBreakState>()
+                .active,
+            "SkipHuddleBreakMessage must finish the huddle break immediately"
+        );
+
+        // 8. Exercise PostGame broadcast screen
+        app.world_mut()
+            .resource_mut::<crate::field::MatchState>()
+            .rules
+            .snap_kind = gridiron_core::SnapKind::GameOver;
+        app.update();
         app.update();
     }
 }

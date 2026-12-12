@@ -4,6 +4,7 @@ pub mod physics;
 pub mod ragdoll;
 
 use bevy::prelude::*;
+use bevy::transform::TransformSystems;
 use gridiron_core::*;
 
 pub struct PlayerPlugin;
@@ -26,11 +27,17 @@ impl Plugin for PlayerPlugin {
                 Update,
                 (
                     mesh::build_player_animation_graph,
+                    mesh::sync_team_uniform_materials,
                     mesh::setup_spawned_player_rigs,
                     mesh::drive_player_animations,
                     mesh::update_player_indicators,
+                    mesh::update_first_person_head_visibility,
                 )
                     .chain(),
+            )
+            .add_systems(
+                PostUpdate,
+                mesh::apply_procedural_motion_polish.before(TransformSystems::Propagate),
             );
     }
 }
@@ -40,20 +47,50 @@ impl Plugin for PlayerPlugin {
 pub enum PlayPhase {
     #[default]
     MatchSetup,
+    PlayCall,
     PreSnap,
     LivePlay,
     PlayDead,
 }
 
-/// Which player entity (if any) the user currently possesses.
-#[derive(Resource, Default)]
+/// Which team and player entity (if any) the user currently possesses.
+#[derive(Resource)]
 pub struct ControlState {
+    /// Team locked to the human player (`Some(Home)` / `Some(Away)`), or `None` for Coach Watch (all-AI).
+    pub user_team: Option<TeamSide>,
     pub controlled: Option<Entity>,
     /// When true (e.g., in Coach Cam without taking manual control), AI drives all 22 players.
     pub ai_takes_over_controlled: bool,
     /// When false (Player Lock), stays on your current player when you throw/handoff/recover.
     /// When true, automatically switches control to the teammate who receives the ball.
     pub auto_switch_to_receiver: bool,
+}
+
+impl Default for ControlState {
+    fn default() -> Self {
+        Self {
+            user_team: Some(TeamSide::Home),
+            controlled: None,
+            ai_takes_over_controlled: false,
+            auto_switch_to_receiver: false,
+        }
+    }
+}
+
+impl ControlState {
+    /// True when the human player is actively controlling players on `team`.
+    #[inline]
+    pub fn controls_team(&self, team: TeamSide) -> bool {
+        !self.ai_takes_over_controlled && self.user_team == Some(team)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TurnoverGainKind {
+    #[default]
+    None,
+    Interception,
+    FumbleRecovery,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,8 +128,11 @@ pub struct RagdollBoneMap {
 pub struct FootballPlayer {
     pub team: TeamSide,
     pub slot_index: usize,
+    pub name: String,
     pub position: Position,
     pub jersey: u8,
+    pub overall: u8,
+    pub is_star: bool,
     pub attributes: PlayerAttributes,
     pub build_scale: Vec3,
     pub assignment: PlayAssignment,
@@ -108,6 +148,7 @@ pub struct FootballPlayer {
     pub getup_timer: f32,
     pub dive_kind: Option<DiveKind>,
     pub dive_timer: f32,
+    pub jump_timer: f32,
     pub stagger_timer: f32,
     pub action_cooldown: f32,
     pub facing_yaw: f32,
@@ -125,7 +166,11 @@ pub struct FootballPlayer {
     pub possession_gain_own_yard: Option<f32>,
     /// True once a defender/returner who gained possession has stepped out of their own end zone.
     pub exited_own_endzone: bool,
+    /// Tracks how this player gained a loose/turnover ball (Interception vs FumbleRecovery)
+    /// so fumble recoveries are NEVER misclassified as interceptions!
+    pub turnover_gain_kind: TurnoverGainKind,
     pub tracked_target_vel: Vec3,
+    pub left_elbow_bone: Option<Entity>,
     pub right_elbow_bone: Option<Entity>,
     pub right_hand_bone: Option<Entity>,
     pub left_hand_bone: Option<Entity>,
@@ -144,8 +189,23 @@ pub struct PlayerControlIntent {
     pub look_dir: Vec3,
     pub action_shove_or_tackle: bool,
     pub action_dive: bool,
+    pub action_jump: bool,
     pub requested_dive_kind: Option<DiveKind>,
     pub low_pad_stance: bool,
+}
+
+/// Attached to players breaking from the huddle and jogging out to their `PreSnap` formation marks.
+#[derive(Component, Debug, Clone)]
+pub struct HuddleBreakTarget {
+    pub dest: Vec3,
+    pub final_yaw: f32,
+    pub start_delay: f32,
+    pub elapsed: f32,
+    pub jog_speed: f32,
+    pub arrived: bool,
+    /// True for the human-controlled player so they walk/jog to their mark manually with WASD
+    /// instead of being moved automatically.
+    pub user_controlled: bool,
 }
 
 /// True when a Quarterback is operating inside the pocket behind the line of scrimmage

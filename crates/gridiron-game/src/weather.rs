@@ -1,11 +1,13 @@
+use bevy::light::EnvironmentMapLight;
 use bevy::prelude::*;
 use gridiron_core::*;
 use rand::Rng;
 
 use crate::camera::MainGameCamera;
 use crate::field::{
-    FieldSurfaceMaterials, StadiumFillLight, StadiumFloodSpot, StadiumSunLight,
+    FieldSurfaceMaterials, MatchState, StadiumFillLight, StadiumFloodSpot, StadiumSunLight,
 };
+use crate::grass::{shell_ao_multiplier, GrassBladeMaterials};
 use crate::kicking::WindState;
 use crate::player::PlayPhase;
 
@@ -396,10 +398,34 @@ fn handle_weather_hotkeys(
 fn tick_weather_state(
     time: Res<Time>,
     phase: Res<State<PlayPhase>>,
+    match_state: Option<Res<MatchState>>,
     mut weather: ResMut<WorldWeatherState>,
     mut wind: ResMut<WindState>,
 ) {
     let dt = time.delta_secs();
+    let in_dome = match_state
+        .as_deref()
+        .is_some_and(|ms| ms.active_stadium().is_dome);
+
+    if in_dome {
+        weather.current = EvaluatedWeatherAtmosphere {
+            cloud_cover: 0.0,
+            sky_darken: 0.0,
+            fog_scale: 1.0,
+            rain_rate: 0.0,
+            storminess: 0.0,
+            snow_rate: 0.0,
+            foggy: 0.0,
+            wind_speed: 0.0,
+            gust_strength: 0.0,
+            wetness: 0.0,
+        };
+        weather.snow_accumulation = 0.0;
+        wind.velocity = Vec3::ZERO;
+        wind.mph = 0.0;
+        wind.compass = "INDOOR";
+        return;
+    }
     weather.transition_elapsed =
         (weather.transition_elapsed + dt).min(weather.transition_duration);
 
@@ -641,19 +667,27 @@ fn update_cloud_deck(
 
 fn update_atmosphere_and_lighting(
     mut commands: Commands,
+    match_state: Option<Res<MatchState>>,
     weather: Res<WorldWeatherState>,
     lightning: Res<LightningState>,
     mut clear_color: ResMut<ClearColor>,
     mut ambient: ResMut<GlobalAmbientLight>,
     surface_mats: Option<Res<FieldSurfaceMaterials>>,
+    blade_mats: Option<Res<GrassBladeMaterials>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut sun_q: Query<(&mut DirectionalLight, &mut Transform), (With<StadiumSunLight>, Without<StadiumFillLight>)>,
     mut fill_q: Query<&mut DirectionalLight, (With<StadiumFillLight>, Without<StadiumSunLight>)>,
     mut spots_q: Query<&mut SpotLight, With<StadiumFloodSpot>>,
-    mut cam_q: Query<(Entity, Option<&mut DistanceFog>), With<MainGameCamera>>,
+    mut cam_q: Query<
+        (Entity, Option<&mut DistanceFog>, Option<&mut EnvironmentMapLight>),
+        With<MainGameCamera>,
+    >,
 ) {
     let cur = weather.current;
     let fl = lightning.flash;
+    let in_dome = match_state
+        .as_deref()
+        .is_some_and(|ms| ms.active_stadium().is_dome);
 
     let (daylight, sky_clear, sun_pos, sun_col, sun_base_lux, amb_base_col, amb_base_lux, flood_base) =
         match weather.time_of_day {
@@ -709,17 +743,28 @@ fn update_atmosphere_and_lighting(
         sky_col.z.clamp(0.0, 1.0),
     );
 
-    // Sun / Moon directional light
+    // Sun / Moon directional light (inside Apex Dome: crisp shadow-free overhead arena wash!)
     if let Ok((mut sun, mut sun_tf)) = sun_q.single_mut() {
-        let cloud_dim = 1.0 - cur.cloud_cover * 0.42 - cur.storminess * 0.20;
-        sun.illuminance = (sun_base_lux * cloud_dim.max(0.22) + fl * 18_000.0).max(500.0);
-        let sc = sun_col.lerp(Vec3::new(0.78, 0.88, 1.0), (fl * 0.7).min(0.8));
-        sun.color = Color::srgb(sc.x, sc.y, sc.z);
-        *sun_tf = Transform::from_translation(sun_pos).looking_at(Vec3::ZERO, Vec3::Y);
+        sun.shadow_maps_enabled = !in_dome;
+        if in_dome {
+            sun.illuminance = 19_500.0;
+            sun.color = Color::srgb(0.96, 0.98, 1.0);
+            *sun_tf = Transform::from_xyz(12.0, 70.0, 8.0).looking_at(Vec3::ZERO, Vec3::Y);
+        } else {
+            let cloud_dim = 1.0 - cur.cloud_cover * 0.42 - cur.storminess * 0.20;
+            sun.illuminance = (sun_base_lux * cloud_dim.max(0.22) + fl * 18_000.0).max(500.0);
+            let sc = sun_col.lerp(Vec3::new(0.78, 0.88, 1.0), (fl * 0.7).min(0.8));
+            sun.color = Color::srgb(sc.x, sc.y, sc.z);
+            *sun_tf = Transform::from_translation(sun_pos).looking_at(Vec3::ZERO, Vec3::Y);
+        }
     }
 
     if let Ok(mut fill) = fill_q.single_mut() {
-        fill.illuminance = 3_800.0 + (1.0 - daylight) * 4_200.0 + fl * 9_000.0;
+        fill.illuminance = if in_dome {
+            7_500.0
+        } else {
+            3_800.0 + (1.0 - daylight) * 4_200.0 + fl * 9_000.0
+        };
     }
 
     // Global ambient light
@@ -759,11 +804,19 @@ fn update_atmosphere_and_lighting(
         directional_light_exponent: 4.0,
         falloff: FogFalloff::from_visibility_squared(fog_visibility),
     };
-    if let Ok((cam_e, existing_fog)) = cam_q.single_mut() {
+    if let Ok((cam_e, existing_fog, env_light)) = cam_q.single_mut() {
         if let Some(mut fog) = existing_fog {
             *fog = desired_fog;
         } else {
             commands.entity(cam_e).insert(desired_fog);
+        }
+        if let Some(mut env) = env_light {
+            let base_env = match weather.time_of_day {
+                TimeOfDayPreset::Afternoon => 520.0,
+                TimeOfDayPreset::GoldenHour => 380.0,
+                TimeOfDayPreset::NightLights => 230.0,
+            };
+            env.intensity = base_env * (1.0 - cur.sky_darken * 0.35) + fl * 320.0;
         }
     }
 
@@ -780,19 +833,56 @@ fn update_atmosphere_and_lighting(
             mat.perceptual_roughness = (base_rough * (1.0 - wet * 0.56)).clamp(0.32, 0.96);
         };
         if let Some(mut m) = materials.get_mut(&surf.grass_light) {
-            apply_turf(&mut m, Vec3::new(0.19, 0.50, 0.20), 0.90);
+            apply_turf(&mut m, surf.grass_light_base, 0.90);
         }
         if let Some(mut m) = materials.get_mut(&surf.grass_dark) {
-            apply_turf(&mut m, Vec3::new(0.16, 0.44, 0.17), 0.90);
+            apply_turf(&mut m, surf.grass_dark_base, 0.90);
         }
         if let Some(mut m) = materials.get_mut(&surf.apron) {
-            apply_turf(&mut m, Vec3::new(0.13, 0.34, 0.14), 0.95);
+            apply_turf(&mut m, surf.apron_base, 0.95);
         }
         if let Some(mut m) = materials.get_mut(&surf.home_ez) {
-            apply_turf(&mut m, Vec3::new(0.09, 0.21, 0.44), 0.88);
+            apply_turf(&mut m, surf.home_ez_base, 0.88);
         }
         if let Some(mut m) = materials.get_mut(&surf.away_ez) {
-            apply_turf(&mut m, Vec3::new(0.56, 0.11, 0.15), 0.88);
+            apply_turf(&mut m, surf.away_ez_base, 0.88);
+        }
+
+        // Sync all 12 volumetric grass shell layers with stadium colors, root-to-tip AO, rain sheen & snow frosting!
+        if let Some(bm) = blade_mats {
+            let apply_shell_stack = |materials: &mut Assets<StandardMaterial>,
+                                     stack: &[Handle<StandardMaterial>],
+                                     base: Vec3,
+                                     base_rough: f32,
+                                     is_painted_bright: bool| {
+                let luma = base.dot(Vec3::new(0.299, 0.587, 0.114));
+                let mut weathered = base.lerp(Vec3::splat(luma), wet * 0.22) * (1.0 - wet * 0.18);
+                weathered = weathered.lerp(Vec3::new(0.84, 0.88, 0.93), snow_acc * 0.52);
+                let rough = (base_rough * (1.0 - wet * 0.56)).clamp(0.32, 0.96);
+                for (layer, handle) in stack.iter().enumerate() {
+                    if let Some(mut m) = materials.get_mut(handle) {
+                        let c = weathered * shell_ao_multiplier(layer, is_painted_bright);
+                        m.base_color = Color::srgb(
+                            c.x.clamp(0.0, 1.0),
+                            c.y.clamp(0.0, 1.0),
+                            c.z.clamp(0.0, 1.0),
+                        );
+                        m.perceptual_roughness = rough;
+                    }
+                }
+            };
+            apply_shell_stack(&mut materials, &bm.light, surf.grass_light_base, 0.84, false);
+            apply_shell_stack(&mut materials, &bm.dark, surf.grass_dark_base, 0.86, false);
+            apply_shell_stack(&mut materials, &bm.apron, surf.apron_base, 0.90, false);
+            apply_shell_stack(&mut materials, &bm.home_ez, surf.home_ez_base, 0.78, true);
+            apply_shell_stack(&mut materials, &bm.away_ez, surf.away_ez_base, 0.78, true);
+            apply_shell_stack(
+                &mut materials,
+                &bm.white_paint,
+                Vec3::new(0.95, 0.96, 0.95),
+                0.80,
+                true,
+            );
         }
     }
 }

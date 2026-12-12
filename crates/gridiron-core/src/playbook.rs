@@ -87,8 +87,16 @@ pub struct PlayFormation {
 pub struct PlayDefinition {
     pub id: String,
     pub name: String,
+    #[serde(default = "default_formation_name")]
+    pub formation_name: String,
+    #[serde(default)]
+    pub description: String,
     pub category: PlayCategory,
     pub formation: PlayFormation,
+}
+
+fn default_formation_name() -> String {
+    "Base".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,8 +172,8 @@ mod tests {
     #[test]
     fn ron_playbooks_load_and_have_11_legal_players_per_play() {
         let lib = PlaybookLibrary::load_or_embedded();
-        assert!(lib.scrimmage_offense().len() >= 6);
-        assert!(lib.scrimmage_defense().len() >= 5);
+        assert!(lib.scrimmage_offense().len() >= 12);
+        assert!(lib.scrimmage_defense().len() >= 9);
 
         for play in &lib.offense {
             assert_eq!(

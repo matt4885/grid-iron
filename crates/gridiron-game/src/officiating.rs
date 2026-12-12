@@ -3,6 +3,7 @@ use bevy::prelude::*;
 use gridiron_core::*;
 use rand::Rng;
 
+use crate::ball::GameLayer;
 use crate::field::MatchState;
 use crate::player::PlayPhase;
 
@@ -13,6 +14,7 @@ impl Plugin for OfficiatingPlugin {
         app.init_resource::<OfficiatingState>()
             .add_message::<OfficiatingEventMessage>()
             .add_message::<PenaltyFlagThrownMessage>()
+            .add_systems(OnEnter(PlayPhase::PlayCall), cleanup_penalty_flags_on_presnap)
             .add_systems(OnEnter(PlayPhase::PreSnap), cleanup_penalty_flags_on_presnap)
             .add_systems(
                 Update,
@@ -148,6 +150,7 @@ fn spawn_3d_penalty_flags(
             PenaltyFlagVisual,
             RigidBody::Dynamic,
             Collider::sphere(0.10),
+            CollisionLayers::new(GameLayer::Prop, [GameLayer::World]),
             Mass(0.30),
             LinearVelocity(toss_vel),
             AngularVelocity(Vec3::new(8.0, 12.0, 6.0)),
@@ -202,6 +205,8 @@ fn handle_pending_penalty_decision(
 
     if let Some(accept) = choice {
         let pending = officiating.pending_decision.take().unwrap();
+        let penalty_against = pending.primary_flag.against;
+        let penalty_yards = pending.primary_flag.kind.yards();
         let flags = vec![pending.primary_flag];
         let res = apply_penalty_decision(
             &mut match_state.rules,
@@ -209,13 +214,24 @@ fn handle_pending_penalty_decision(
             &flags,
             accept,
         );
+        if accept {
+            match_state
+                .stats
+                .record_penalty(penalty_against, penalty_yards);
+        } else if let Some(scorer) = res.scoring_team {
+            let quarter = match_state.rules.clock.quarter;
+            match_state
+                .stats
+                .record_points(scorer, quarter, res.scored_points);
+        }
         let q_ev = match_state.rules.check_quarter_expiration_after_play();
-        match_state.last_headline = match q_ev {
+        let raw_hl = match q_ev {
             ClockEvent::HalftimeReached => format!("{} — HALFTIME!", res.headline),
             ClockEvent::GameEnded => format!("{} — FINAL!", res.headline),
             ClockEvent::QuarterEnded(q) => format!("{} — END OF Q{q}!", res.headline),
             _ => res.headline,
         };
+        match_state.last_headline = match_state.format_headline(raw_hl);
         match_state.play_dead_timer = 2.4;
     }
 }

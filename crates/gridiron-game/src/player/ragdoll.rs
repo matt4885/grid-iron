@@ -5,7 +5,7 @@ use bevy::math::Affine3A;
 use bevy::prelude::*;
 use bevy::transform::TransformSystems;
 
-use crate::ball::BallState;
+use crate::ball::{BallState, GameLayer};
 use crate::player::mesh::PlayerVisualAssets;
 use crate::player::{FootballPlayer, PlayPhase, RagdollBoneMap};
 
@@ -15,6 +15,7 @@ impl Plugin for RagdollPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<ActivateRagdollMessage>()
             .add_message::<DeactivateRagdollMessage>()
+            .add_systems(OnEnter(PlayPhase::PlayCall), cleanup_all_ragdolls)
             .add_systems(OnEnter(PlayPhase::PreSnap), cleanup_all_ragdolls)
             .add_systems(
                 FixedUpdate,
@@ -28,7 +29,9 @@ impl Plugin for RagdollPlugin {
             )
             .add_systems(
                 PostUpdate,
-                sync_ragdoll_to_skeleton.before(TransformSystems::Propagate),
+                (sync_ragdoll_to_skeleton, blend_ragdoll_recovery_to_anim)
+                    .chain()
+                    .before(TransformSystems::Propagate),
             );
     }
 }
@@ -80,9 +83,25 @@ pub struct ActiveRagdoll {
     pub intermediate_bones: Vec<(Entity, Entity)>, // (bone, parent_bone)
 }
 
-fn cleanup_all_ragdolls(mut commands: Commands, parts: Query<Entity, With<RagdollPart>>) {
+/// Smoothly slerps final ragdoll bone poses into the newly active `GetUp` animation over ~0.22s
+/// so recovering players transition organically off the turf instead of snapping upright in 1 frame!
+#[derive(Component)]
+pub struct RagdollRecoveryBlend {
+    pub elapsed: f32,
+    pub duration: f32,
+    pub bone_snapshots: Vec<(Entity, Quat, Option<Vec3>)>,
+}
+
+fn cleanup_all_ragdolls(
+    mut commands: Commands,
+    parts: Query<Entity, With<RagdollPart>>,
+    blends: Query<Entity, With<RagdollRecoveryBlend>>,
+) {
     for e in &parts {
         commands.entity(e).despawn();
+    }
+    for e in &blends {
+        commands.entity(e).remove::<RagdollRecoveryBlend>();
     }
 }
 
@@ -195,6 +214,15 @@ fn handle_activate_ragdoll(
                     RagdollPart { owner: msg.player },
                     RigidBody::Dynamic,
                     collider,
+                    CollisionLayers::new(
+                        GameLayer::Ragdoll,
+                        [
+                            GameLayer::World,
+                            GameLayer::Player,
+                            GameLayer::Ragdoll,
+                            GameLayer::Ball,
+                        ],
+                    ),
                     Mass((total_mass * mass_frac).max(2.0)),
                     LinearVelocity(msg.initial_vel),
                     LinearDamping(0.65),
@@ -509,12 +537,29 @@ fn handle_deactivate_ragdoll(
         &mut LinearVelocity,
     )>,
     rb_tfs: Query<&Transform, (With<RagdollPart>, Without<FootballPlayer>)>,
+    bone_tfs: Query<&Transform, (Without<FootballPlayer>, Without<RagdollPart>)>,
     all_parts: Query<(Entity, &RagdollPart)>,
 ) {
     for msg in reader.read() {
         let Ok((mut fp, ragdoll, mut root_tf, mut root_vel)) = players.get_mut(msg.player) else {
             continue;
         };
+
+        // Snapshot final ragdoll local bone transforms so we can smoothly slerp into `GetUp`!
+        let mut bone_snapshots = Vec::with_capacity(ragdoll.links.len());
+        for link in &ragdoll.links {
+            if let Ok(btf) = bone_tfs.get(link.bone_entity) {
+                bone_snapshots.push((
+                    link.bone_entity,
+                    btf.rotation,
+                    if link.is_hips {
+                        Some(btf.translation)
+                    } else {
+                        None
+                    },
+                ));
+            }
+        }
 
         // Place upright capsule cleanly where the ragdoll pelvis ended up on the grass
         let center_y = 1.88 * fp.build_scale.y * 0.5;
@@ -536,7 +581,15 @@ fn handle_deactivate_ragdoll(
             .entity(msg.player)
             .remove::<ActiveRagdoll>()
             .remove::<Sensor>()
-            .insert((RigidBody::Dynamic, LockedAxes::ROTATION_LOCKED));
+            .insert((
+                RigidBody::Dynamic,
+                LockedAxes::ROTATION_LOCKED,
+                RagdollRecoveryBlend {
+                    elapsed: 0.0,
+                    duration: 0.22,
+                    bone_snapshots,
+                },
+            ));
 
         if let Some(ref graph_handle) = visuals.anim_graph {
             commands
@@ -644,6 +697,37 @@ fn sync_ragdoll_to_skeleton(
                 }
                 let updated_aff = parent_aff * btf.compute_affine();
                 world_affines.insert(link.bone_entity, updated_aff);
+            }
+        }
+    }
+}
+
+/// Blends the final ragdoll pose smoothly into the animated `GetUp` skeleton over `duration`.
+fn blend_ragdoll_recovery_to_anim(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut blends: Query<(Entity, &mut RagdollRecoveryBlend), Without<ActiveRagdoll>>,
+    mut bone_tfs: Query<&mut Transform, (Without<FootballPlayer>, Without<RagdollPart>)>,
+) {
+    let dt = time.delta_secs();
+    for (entity, mut blend) in &mut blends {
+        blend.elapsed += dt;
+        let t = (blend.elapsed / blend.duration).clamp(0.0, 1.0);
+        // Smoothstep easing so blend starts locked to ragdoll and dissolves seamlessly into GetUp!
+        let smooth_t = t * t * (3.0 - 2.0 * t);
+        let ragdoll_weight = 1.0 - smooth_t;
+
+        if ragdoll_weight <= 0.005 {
+            commands.entity(entity).remove::<RagdollRecoveryBlend>();
+            continue;
+        }
+
+        for &(bone_e, snap_rot, snap_trans) in &blend.bone_snapshots {
+            if let Ok(mut btf) = bone_tfs.get_mut(bone_e) {
+                btf.rotation = btf.rotation.slerp(snap_rot, ragdoll_weight);
+                if let Some(st) = snap_trans {
+                    btf.translation = btf.translation.lerp(st, ragdoll_weight);
+                }
             }
         }
     }

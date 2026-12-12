@@ -96,6 +96,19 @@ impl PenaltyKind {
         }
     }
 
+    pub fn yards(self) -> u32 {
+        match self {
+            PenaltyKind::RoughingThePasser | PenaltyKind::DefensivePassInterference => 15,
+            PenaltyKind::OffensivePassInterference => 10,
+            PenaltyKind::IllegalForwardPass
+            | PenaltyKind::PassBeyondLineOfScrimmage
+            | PenaltyKind::IneligibleDownfield
+            | PenaltyKind::Offsides
+            | PenaltyKind::FalseStart
+            | PenaltyKind::DelayOfGame => 5,
+        }
+    }
+
     /// Priority used when multiple flags against the same team occur on one down (picks biggest enforcement).
     pub fn severity_rank(self) -> u8 {
         match self {

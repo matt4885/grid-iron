@@ -4,6 +4,8 @@ use rand::Rng;
 
 use crate::ball::{BallState, Football, PlayDeadMessage};
 use crate::field::MatchState;
+use crate::officiating::OfficiatingState;
+use crate::play::HuddleBreakState;
 use crate::player::{ControlState, FootballPlayer, PlayPhase};
 
 pub struct KickingPlugin;
@@ -110,6 +112,7 @@ pub struct LastBallPosition(pub Option<Vec3>);
 
 fn reset_kick_meter_on_presnap(
     match_state: Res<MatchState>,
+    control: Res<ControlState>,
     mut meter: ResMut<KickMeterState>,
     mut last_pos: ResMut<LastBallPosition>,
 ) {
@@ -117,7 +120,19 @@ fn reset_kick_meter_on_presnap(
     meter.charging = false;
     meter.power = 0.0;
     meter.ramp_dir = 1.0;
-    meter.ai_timer = 1.35;
+    let human_defending_kick = control.user_team.is_some()
+        && !control.ai_takes_over_controlled
+        && control.user_team != Some(match_state.rules.possession);
+    meter.ai_timer = if human_defending_kick
+        && matches!(
+            match_state.rules.snap_kind,
+            SnapKind::Punt | SnapKind::FieldGoal | SnapKind::ExtraPointKick
+        )
+    {
+        2.8
+    } else {
+        1.45
+    };
     meter.loft_deg = match match_state.rules.snap_kind {
         SnapKind::Kickoff { .. } => 42.0,
         SnapKind::Punt => 48.0,
@@ -180,6 +195,8 @@ fn update_kick_controls_and_ai(
     mouse: Res<ButtonInput<MouseButton>>,
     mut match_state: ResMut<MatchState>,
     control: Res<ControlState>,
+    huddle_break: Res<HuddleBreakState>,
+    officiating: Res<OfficiatingState>,
     wind: Res<WindState>,
     mut meter: ResMut<KickMeterState>,
     mut next_phase: ResMut<NextState<PlayPhase>>,
@@ -189,6 +206,11 @@ fn update_kick_controls_and_ai(
     let Some(kind) = kick_kind_from_snap(match_state.rules.snap_kind) else {
         return;
     };
+
+    // Never kick while teams are still breaking the huddle / jogging to their punt & return spots!
+    if huddle_break.active || officiating.pending_decision.is_some() {
+        return;
+    }
 
     let kicking_team = match_state.rules.possession;
     let kicker_exists = players.iter().any(|(_, p)| {
@@ -209,8 +231,30 @@ fn update_kick_controls_and_ai(
     let dt = time.delta_secs();
 
     if !user_is_kicking {
-        // AI auto-aims (compensating gently for wind) and launches after short cadence!
+        let human_defending =
+            control.user_team.is_some() && !control.ai_takes_over_controlled;
+        if human_defending && keys.just_pressed(KeyCode::Space) {
+            meter.ai_timer = meter.ai_timer.min(0.20);
+        }
+
+        // AI auto-aims (compensating gently for wind) and launches after clean pre-kick cadence!
         meter.ai_timer -= dt;
+        if human_defending && meter.ai_timer > 0.0 {
+            let rem = meter.ai_timer.max(0.0);
+            let label = match kind {
+                KickKind::Punt => "PUNT RETURN",
+                KickKind::Kickoff => "KICK RETURN",
+                KickKind::FieldGoal => "DEFEND FIELD GOAL",
+                KickKind::ExtraPoint => "DEFEND EXTRA POINT",
+            };
+            match_state.last_headline = if rem > 0.7 {
+                format!(
+                    "{label} — KICK IN {rem:.1}s  |  [WASD] SHIFT  |  [B] PLAYBOOK  |  [SPACE] READY"
+                )
+            } else {
+                format!("{label} — SNAP & KICK IMMINENT!")
+            };
+        }
         if meter.ai_timer <= 0.0 {
             let mut rng = rand::rng();
             let wind_comp = -wind.velocity.x * 0.014 * drive_direction(kicking_team);
@@ -352,6 +396,8 @@ fn check_upright_crossing_and_kick_dead(
         kind,
         flight_time,
         bounced,
+        bounce_time,
+        rest_time,
     } = *ball_state
     else {
         last_pos.0 = None;
@@ -426,8 +472,11 @@ fn check_upright_crossing_and_kick_dead(
                 });
                 return;
             }
-            // Punt downed/stopped on turf after rolling
-            if kind == KickKind::Punt && bounced && flight_time > 3.2 {
+            // Punt stays LIVE while bouncing/rolling on the turf so the receiving team can still
+            // scoop & return it or the kicking team can run down and stop/down it!
+            // Only blow dead automatically once it physically rolls to a complete stop (or 8.5s cap).
+            if kind == KickKind::Punt && should_bounced_punt_blow_dead(bounced, bounce_time, rest_time)
+            {
                 let recv_yd = (100.0 - off_yd).clamp(1.0, 99.0);
                 *ball_state = BallState::Dead;
                 play_dead_writer.write(PlayDeadMessage {
@@ -442,4 +491,32 @@ fn check_upright_crossing_and_kick_dead(
 
     last_pos.0 = Some(cur);
     let _ = match_state;
+}
+
+/// Pure NFL Rule 9-4 helper: a bounced punt remains live while rolling on the field so the
+/// receiving team can still pick it up or the punting team can down it, and only blows dead
+/// automatically once it physically comes to rest on the turf (or hits a safety roll cap).
+#[inline]
+pub fn should_bounced_punt_blow_dead(bounced: bool, bounce_time: f32, rest_time: f32) -> bool {
+    bounced && (rest_time >= 0.85 || bounce_time >= 8.5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounced_punt_stays_live_while_rolling_and_only_ends_at_rest_or_timeout() {
+        // First bounce after a 4.2s hangtime punt: MUST stay live so it rolls!
+        assert!(!should_bounced_punt_blow_dead(true, 0.05, 0.0));
+        assert!(!should_bounced_punt_blow_dead(true, 2.5, 0.0));
+        assert!(!should_bounced_punt_blow_dead(true, 3.0, 0.4));
+
+        // Comes to rest on turf -> dead at resting spot
+        assert!(should_bounced_punt_blow_dead(true, 2.4, 0.90));
+        // Safety cap if still trickling after 8.5s of rolling -> dead
+        assert!(should_bounced_punt_blow_dead(true, 8.6, 0.0));
+        // Unbounced kick in the air -> never dead from rest check
+        assert!(!should_bounced_punt_blow_dead(false, 0.0, 2.0));
+    }
 }

@@ -5,12 +5,15 @@ use bevy::window::{CursorGrabMode, CursorOptions};
 use gridiron_core::{Position, *};
 
 use crate::ball::{
-    compute_throw_velocity, BallState, HandoffMessage, ThrowBallMessage, ThrowChargeState,
+    compute_throw_velocity, BallState, Football, HandoffMessage, ThrowBallMessage, ThrowChargeState,
 };
 use crate::camera::{CameraMode, CameraRig};
-use crate::field::MatchState;
+use crate::field::{DefensiveStCall, MatchState};
 use crate::officiating::OfficiatingState;
-use crate::play::{PreferredControlSlot, ResetFormationMessage, SnapBallMessage};
+use crate::play::{
+    CpuCoordinatorState, HuddleBreakState, PreferredControlSlot, ResetFormationMessage,
+    SkipHuddleBreakMessage, SnapBallMessage,
+};
 use crate::player::{ControlState, FootballPlayer, PlayPhase, PlayerControlIntent};
 
 pub struct InputPlugin;
@@ -25,9 +28,11 @@ impl Plugin for InputPlugin {
                 handle_player_movement_and_actions,
             )
                 .chain()
-                .run_if(not(in_state(PlayPhase::MatchSetup))),
+                .run_if(not(in_state(PlayPhase::MatchSetup)))
+                .run_if(not(in_state(PlayPhase::PlayCall))),
         )
-        .add_systems(OnEnter(PlayPhase::MatchSetup), unlock_cursor_on_setup);
+        .add_systems(OnEnter(PlayPhase::MatchSetup), unlock_cursor_on_setup)
+        .add_systems(OnEnter(PlayPhase::PlayCall), unlock_cursor_on_setup);
     }
 }
 
@@ -112,14 +117,19 @@ fn handle_play_and_camera_hotkeys(
     mut rig: ResMut<CameraRig>,
     mut control: ResMut<ControlState>,
     mut preferred: ResMut<PreferredControlSlot>,
+    mut cpu_coord: ResMut<CpuCoordinatorState>,
+    huddle_break: Res<HuddleBreakState>,
     ball_state: Res<BallState>,
     mut snap_writer: MessageWriter<SnapBallMessage>,
+    mut skip_huddle_writer: MessageWriter<SkipHuddleBreakMessage>,
     mut reset_writer: MessageWriter<ResetFormationMessage>,
-    players: Query<(Entity, &FootballPlayer)>,
+    ball_q: Query<&Transform, (With<Football>, Without<FootballPlayer>)>,
+    players: Query<(Entity, &FootballPlayer, &Transform)>,
 ) {
     // C: Cycle Camera Mode (3rd Person -> 1st Person -> Coach Cam)
     if keys.just_pressed(KeyCode::KeyC) {
         rig.mode = rig.mode.next();
+        rig.initialized = false;
         control.ai_takes_over_controlled = rig.mode == CameraMode::CoachCam;
     }
 
@@ -138,22 +148,30 @@ fn handle_play_and_camera_hotkeys(
         control.auto_switch_to_receiver = !control.auto_switch_to_receiver;
     }
 
+    let possession = match_state.rules.possession;
+    let user_on_offense = control.user_team.is_none_or(|t| t == possession);
+
     // Special Match Flow Choices in PreSnap
     if *phase.get() == PlayPhase::PreSnap {
         match match_state.rules.snap_kind {
             SnapKind::ExtraPointChoice => {
-                if keys.just_pressed(KeyCode::Digit1) {
-                    match_state.rules.choose_extra_point_kick();
-                    reset_writer.write(ResetFormationMessage);
-                } else if keys.just_pressed(KeyCode::Digit2) {
-                    match_state.rules.choose_two_point_conversion();
-                    reset_writer.write(ResetFormationMessage);
+                if user_on_offense {
+                    if keys.just_pressed(KeyCode::Digit1) {
+                        match_state.rules.choose_extra_point_kick();
+                        cpu_coord.play_called_for_snap = false;
+                        reset_writer.write(ResetFormationMessage);
+                    } else if keys.just_pressed(KeyCode::Digit2) {
+                        match_state.rules.choose_two_point_conversion();
+                        cpu_coord.play_called_for_snap = false;
+                        reset_writer.write(ResetFormationMessage);
+                    }
                 }
                 return;
             }
             SnapKind::Halftime => {
                 if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space) {
                     match_state.rules.start_second_half();
+                    cpu_coord.play_called_for_snap = false;
                     reset_writer.write(ResetFormationMessage);
                 }
                 return;
@@ -167,73 +185,148 @@ fn handle_play_and_camera_hotkeys(
             _ => {}
         }
 
-        // T: Call Timeout (stops game clock!)
+        // T: Call Timeout for your team (works on Offense OR Defense to stop the clock!)
         if keys.just_pressed(KeyCode::KeyT) {
-            let team = match_state.rules.possession;
+            let team = control.user_team.unwrap_or(possession);
             if match_state.rules.call_timeout(team) {
                 match_state.last_headline = format!(
                     "TIMEOUT {} ({} LEFT)",
-                    team.label(),
+                    match_state.team_abbr(team),
                     match_state.rules.timeouts_for(team)
                 );
             }
         }
 
-        // Space snaps on scrimmage & 2-point conversion plays (kick plays use KickingPlugin!)
+        // Space: Skip huddle break if still jogging to the line; otherwise Snap (Offense) or Ready (Defense)!
         if keys.just_pressed(KeyCode::Space)
             && matches!(
                 match_state.rules.snap_kind,
-                SnapKind::Scrimmage | SnapKind::TwoPointConversion
+                SnapKind::Scrimmage | SnapKind::TwoPointConversion | SnapKind::Punt | SnapKind::FieldGoal
             )
         {
-            snap_writer.write(SnapBallMessage);
+            if huddle_break.active {
+                skip_huddle_writer.write(SkipHuddleBreakMessage);
+            } else if matches!(
+                match_state.rules.snap_kind,
+                SnapKind::Scrimmage | SnapKind::TwoPointConversion
+            ) {
+                if user_on_offense {
+                    snap_writer.write(SnapBallMessage);
+                } else if cpu_coord.play_called_for_snap && cpu_coord.presnap_elapsed > 0.45 {
+                    cpu_coord.snap_timer = cpu_coord.snap_timer.min(0.25);
+                }
+            }
         }
 
-        // Pre-snap Play Selection (1-6 Offense from RON playbook, P = Punt, F = Field Goal, F1-F5 Defense)
+        // B: Open Visual X's & O's Playbook sheet during PreSnap (including Punt & Field Goal!)
+        if keys.just_pressed(KeyCode::KeyB)
+            && matches!(
+                match_state.rules.snap_kind,
+                SnapKind::Scrimmage
+                    | SnapKind::TwoPointConversion
+                    | SnapKind::Punt
+                    | SnapKind::FieldGoal
+            )
+            && control.user_team.is_some()
+            && !control.ai_takes_over_controlled
+        {
+            next_phase.set(PlayPhase::PlayCall);
+            return;
+        }
+
+        // Pre-snap Quick Audibles:
+        // - User on Offense: [1-9,0,-,=] Offense, [P] Punt, [F] Field Goal (Coach Watch also allows [F1-F5] Defense)
+        // - User on Defense: [1-9] or [F1-F5] selects YOUR Defense (CPU offense stays secret!)
         if matches!(
             match_state.rules.snap_kind,
             SnapKind::Scrimmage | SnapKind::TwoPointConversion | SnapKind::Punt | SnapKind::FieldGoal
         ) {
             let mut changed = false;
-            let off_keys = [
+            let num_keys = [
                 KeyCode::Digit1,
                 KeyCode::Digit2,
                 KeyCode::Digit3,
                 KeyCode::Digit4,
                 KeyCode::Digit5,
                 KeyCode::Digit6,
+                KeyCode::Digit7,
+                KeyCode::Digit8,
+                KeyCode::Digit9,
+                KeyCode::Digit0,
+                KeyCode::Minus,
+                KeyCode::Equal,
             ];
-            for (idx, k) in off_keys.iter().enumerate() {
-                if keys.just_pressed(*k) {
-                    match_state.offensive_play_idx = idx;
-                    if matches!(match_state.rules.snap_kind, SnapKind::Punt | SnapKind::FieldGoal) {
-                        match_state.rules.snap_kind = SnapKind::Scrimmage;
-                    }
-                    changed = true;
-                }
-            }
-
-            if match_state.rules.snap_kind != SnapKind::TwoPointConversion {
-                if keys.just_pressed(KeyCode::KeyP) {
-                    match_state.rules.snap_kind = SnapKind::Punt;
-                    changed = true;
-                } else if keys.just_pressed(KeyCode::KeyF) {
-                    match_state.rules.snap_kind = SnapKind::FieldGoal;
-                    changed = true;
-                }
-            }
-
-            let def_keys = [
+            let def_fn_keys = [
                 KeyCode::F1,
                 KeyCode::F2,
                 KeyCode::F3,
                 KeyCode::F4,
                 KeyCode::F5,
             ];
-            for (idx, k) in def_keys.iter().enumerate() {
-                if keys.just_pressed(*k) {
-                    match_state.defensive_play_idx = idx;
-                    changed = true;
+            let off_len = match_state.playbooks.scrimmage_offense().len();
+            let def_len = match_state.playbooks.scrimmage_defense().len();
+
+            if user_on_offense {
+                for (idx, k) in num_keys.iter().take(off_len).enumerate() {
+                    if keys.just_pressed(*k) {
+                        match_state.offensive_play_idx = idx;
+                        if matches!(
+                            match_state.rules.snap_kind,
+                            SnapKind::Punt | SnapKind::FieldGoal
+                        ) {
+                            match_state.rules.snap_kind = SnapKind::Scrimmage;
+                        }
+                        changed = true;
+                    }
+                }
+
+                if match_state.rules.snap_kind != SnapKind::TwoPointConversion {
+                    if keys.just_pressed(KeyCode::KeyP) {
+                        match_state.rules.snap_kind = SnapKind::Punt;
+                        changed = true;
+                    } else if keys.just_pressed(KeyCode::KeyF) {
+                        match_state.rules.snap_kind = SnapKind::FieldGoal;
+                        changed = true;
+                    }
+                }
+
+                if control.user_team.is_none() {
+                    for (idx, k) in def_fn_keys.iter().enumerate() {
+                        if keys.just_pressed(*k) {
+                            match_state.defensive_play_idx = idx;
+                            changed = true;
+                        }
+                    }
+                }
+            } else if matches!(
+                match_state.rules.snap_kind,
+                SnapKind::Scrimmage
+                    | SnapKind::TwoPointConversion
+                    | SnapKind::Punt
+                    | SnapKind::FieldGoal
+            ) {
+                for (idx, k) in num_keys.iter().take(def_len).enumerate() {
+                    if keys.just_pressed(*k) {
+                        match_state.defensive_play_idx = idx;
+                        match_state.defensive_st_call = DefensiveStCall::BaseDefense;
+                        changed = true;
+                    }
+                }
+                for (idx, k) in def_fn_keys.iter().enumerate() {
+                    if keys.just_pressed(*k) {
+                        match_state.defensive_play_idx = idx;
+                        match_state.defensive_st_call = DefensiveStCall::BaseDefense;
+                        changed = true;
+                    }
+                }
+                if match_state.rules.snap_kind != SnapKind::TwoPointConversion {
+                    if keys.just_pressed(KeyCode::KeyP) {
+                        match_state.defensive_st_call = DefensiveStCall::PuntReturn;
+                        changed = true;
+                    } else if keys.just_pressed(KeyCode::KeyF) {
+                        match_state.defensive_st_call = DefensiveStCall::FgBlock;
+                        changed = true;
+                    }
                 }
             }
 
@@ -254,38 +347,85 @@ fn handle_play_and_camera_hotkeys(
         }
     }
 
-    // Q: Quick-jump to Ball Carrier (live) or Offensive QB/Kicker (pre-snap)
+    // Q: Smart Quick-Switch within YOUR team:
+    // - If a teammate holds the ball -> jump to ball carrier (offense or INT/fumble return!)
+    // - If on Defense during LivePlay -> jump to the nearest upright defender to the ball!
+    // - Pre-snap -> jump to QB/Kicker (Offense) or Returner/ILB (Defense)
     if keys.just_pressed(KeyCode::KeyQ) {
-        let target = match *ball_state {
-            BallState::Held(e) => Some(e),
-            _ => players
-                .iter()
-                .find(|(_, p)| {
-                    p.team == match_state.rules.possession
-                        && (p.position == Position::Qb
-                            || matches!(p.assignment, PlayAssignment::Kicker { .. }))
-                })
-                .map(|(e, _)| e),
+        let my_team = control.user_team;
+        let ball_pos = ball_q.single().ok().map(|tf| tf.translation);
+
+        let carrier_on_my_team = match *ball_state {
+            BallState::Held(e) => players
+                .get(e)
+                .ok()
+                .filter(|(_, p, _)| my_team.is_none_or(|t| p.team == t))
+                .map(|(e, _, _)| e),
+            _ => None,
         };
+
+        let target = carrier_on_my_team.or_else(|| {
+            if *phase.get() == PlayPhase::LivePlay && !user_on_offense {
+                if let (Some(team), Some(bpos)) = (my_team, ball_pos) {
+                    return players
+                        .iter()
+                        .filter(|(_, p, _)| p.team == team && !p.knocked_down)
+                        .min_by(|(_, _, a), (_, _, b)| {
+                            a.translation
+                                .distance_squared(bpos)
+                                .total_cmp(&b.translation.distance_squared(bpos))
+                        })
+                        .map(|(e, _, _)| e);
+                }
+            }
+            if user_on_offense {
+                players
+                    .iter()
+                    .find(|(_, p, _)| {
+                        p.team == possession
+                            && (p.position == Position::Qb
+                                || matches!(p.assignment, PlayAssignment::Kicker { .. }))
+                    })
+                    .map(|(e, _, _)| e)
+            } else {
+                let def_team = my_team.unwrap_or_else(|| possession.opponent());
+                players
+                    .iter()
+                    .find(|(_, p, _)| {
+                        p.team == def_team && matches!(p.assignment, PlayAssignment::KickReturner)
+                    })
+                    .or_else(|| {
+                        players
+                            .iter()
+                            .find(|(_, p, _)| p.team == def_team && p.position == Position::Ilb)
+                    })
+                    .map(|(e, _, _)| e)
+            }
+        });
+
         if let Some(e) = target {
-            if let Ok((_, p)) = players.get(e) {
+            if let Ok((_, p, _)) = players.get(e) {
                 control.controlled = Some(e);
                 control.ai_takes_over_controlled = false;
-                preferred.on_offense = p.team == match_state.rules.possession;
-                preferred.slot_index = p.slot_index;
+                if p.team == possession {
+                    preferred.offense_slot = p.slot_index;
+                } else {
+                    preferred.defense_slot = p.slot_index;
+                }
                 if rig.mode == CameraMode::CoachCam {
                     rig.mode = CameraMode::ThirdPerson;
+                    rig.initialized = false;
                 }
             }
         }
     }
 
-    // Tab / Shift+Tab: Switch possession across ALL 22 players!
+    // Tab / Shift+Tab: Cycle across YOUR team's 11 players (or all 22 in Coach Watch)
     if keys.just_pressed(KeyCode::Tab) {
-        let possession = match_state.rules.possession;
         let mut roster: Vec<(Entity, bool, usize)> = players
             .iter()
-            .map(|(e, p)| (e, p.team == possession, p.slot_index))
+            .filter(|(_, p, _)| control.user_team.is_none_or(|t| p.team == t))
+            .map(|(e, p, _)| (e, p.team == possession, p.slot_index))
             .collect();
         roster.sort_by_key(|(_, is_off, slot)| (!*is_off, *slot));
 
@@ -303,10 +443,14 @@ fn handle_play_and_camera_hotkeys(
             let (next_e, is_off, slot) = roster[next_idx];
             control.controlled = Some(next_e);
             control.ai_takes_over_controlled = false;
-            preferred.on_offense = is_off;
-            preferred.slot_index = slot;
+            if is_off {
+                preferred.offense_slot = slot;
+            } else {
+                preferred.defense_slot = slot;
+            }
             if rig.mode == CameraMode::CoachCam {
                 rig.mode = CameraMode::ThirdPerson;
+                rig.initialized = false;
             }
         }
     }
@@ -319,12 +463,14 @@ fn handle_player_movement_and_actions(
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     match_state: Res<MatchState>,
     officiating: Res<OfficiatingState>,
+    huddle_break: Res<HuddleBreakState>,
     rig: Res<CameraRig>,
     mut control: ResMut<ControlState>,
     ball_state: Res<BallState>,
     mut throw_charge: ResMut<ThrowChargeState>,
     mut throw_writer: MessageWriter<ThrowBallMessage>,
     mut handoff_writer: MessageWriter<HandoffMessage>,
+    ball_q: Query<&Transform, (With<Football>, Without<FootballPlayer>)>,
     mut players: Query<(
         Entity,
         &FootballPlayer,
@@ -344,13 +490,25 @@ fn handle_player_movement_and_actions(
         return;
     };
 
-    // Allow a user-controlled DEFENDER to creep/shift during PreSnap (can risk jumping Offsides!)
+    // During PreSnap:
+    // - While breaking the huddle, the user walks/jogs their controlled player to their mark with WASD!
+    // - Once set, a user-controlled DEFENDER can still creep/shift pre-snap (can risk jumping Offsides!).
     if cur_phase == PlayPhase::PreSnap {
         throw_charge.charging = false;
         throw_charge.charge = 0.0;
-        if match_state.rules.snap_kind == SnapKind::Scrimmage {
+        let can_walk_now = huddle_break.active
+            || matches!(
+                match_state.rules.snap_kind,
+                SnapKind::Scrimmage
+                    | SnapKind::TwoPointConversion
+                    | SnapKind::Punt
+                    | SnapKind::FieldGoal
+                    | SnapKind::ExtraPointKick
+            );
+        if can_walk_now {
             if let Ok((_, player, mut intent, _, _)) = players.get_mut(ctrl_e) {
-                if player.team != match_state.rules.possession {
+                let is_defender = player.team != match_state.rules.possession;
+                if huddle_break.active || is_defender {
                     let fwd = rig.horizontal_forward();
                     let right = rig.horizontal_right();
                     let mut mv = Vec3::ZERO;
@@ -366,9 +524,10 @@ fn handle_player_movement_and_actions(
                     if keys.pressed(KeyCode::KeyA) {
                         mv -= right;
                     }
-                    intent.move_dir = mv.normalize_or_zero() * 0.48;
+                    intent.move_dir = mv.normalize_or_zero();
+                    intent.sprint =
+                        keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
                     intent.look_dir = fwd;
-                    intent.sprint = false;
                 }
             }
         }
@@ -417,17 +576,34 @@ fn handle_player_movement_and_actions(
     intent.low_pad_stance = keys.pressed(KeyCode::ControlLeft) || player.position.is_offensive_line();
     intent.look_dir = fwd;
 
+    let ball_world_pos = ball_q.single().ok().map(|btf| btf.translation);
+    let is_carrier_now = *ball_state == BallState::Held(ctrl_e);
+    let ball_flying = matches!(*ball_state, BallState::InFlight { .. });
+
+    // `F`: Dedicated vertical Jump (high-point catch or pass bat) while off-ball in LivePlay
+    if !is_carrier_now && keys.just_pressed(KeyCode::KeyF) {
+        intent.action_jump = true;
+    }
+
     if keys.just_pressed(KeyCode::Space) {
-        intent.action_dive = true;
-        let is_carrier_now = *ball_state == BallState::Held(ctrl_e);
-        let ball_flying = matches!(*ball_state, BallState::InFlight { .. });
-        intent.requested_dive_kind = Some(if is_carrier_now {
-            crate::player::DiveKind::Yardage
-        } else if ball_flying {
-            crate::player::DiveKind::Catch
+        let high_overhead_ball = ball_flying
+            && !is_carrier_now
+            && ball_world_pos.is_some_and(|bpos| {
+                let horiz = Vec2::new(bpos.x - tf.translation.x, bpos.z - tf.translation.z).length();
+                bpos.y > 1.95 && horiz < 4.5
+            });
+        if high_overhead_ball {
+            intent.action_jump = true;
         } else {
-            crate::player::DiveKind::Tackle
-        });
+            intent.action_dive = true;
+            intent.requested_dive_kind = Some(if is_carrier_now {
+                crate::player::DiveKind::Yardage
+            } else if ball_flying {
+                crate::player::DiveKind::Catch
+            } else {
+                crate::player::DiveKind::Tackle
+            });
+        }
     }
 
     let is_carrier = *ball_state == BallState::Held(ctrl_e);
@@ -467,7 +643,7 @@ fn handle_player_movement_and_actions(
     }
 
     if is_carrier && can_attempt_throw {
-        let launch_origin = tf.translation + Vec3::Y * 0.62 + aim_dir * 0.42;
+        let launch_origin = tf.translation + Vec3::Y * 0.90 + aim_dir * 0.42;
 
         if mouse_buttons.pressed(MouseButton::Left) {
             throw_charge.charging = true;

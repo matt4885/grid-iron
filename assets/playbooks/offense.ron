@@ -3,6 +3,8 @@
         (
             id: "inside_zone",
             name: "Inside Zone",
+            formation_name: "Shotgun",
+            description: "Interior zone wash with downhill A-gap cutback lane.",
             category: Run,
             formation: (
                 slots: [
@@ -21,48 +23,10 @@
             ),
         ),
         (
-            id: "quick_slants",
-            name: "Quick Slants",
-            category: Pass,
-            formation: (
-                slots: [
-                    (position: C, jersey: 55, offset_yards: (0.0, -0.45), assignment: PassBlock(drop_depth_yards: 1.5)),
-                    (position: Lg, jersey: 66, offset_yards: (-1.45, -0.7), assignment: PassBlock(drop_depth_yards: 2.0)),
-                    (position: Rg, jersey: 68, offset_yards: (1.45, -0.7), assignment: PassBlock(drop_depth_yards: 2.0)),
-                    (position: Lt, jersey: 71, offset_yards: (-2.95, -1.0), assignment: PassBlock(drop_depth_yards: 3.2)),
-                    (position: Rt, jersey: 74, offset_yards: (2.95, -1.0), assignment: PassBlock(drop_depth_yards: 3.2)),
-                    (position: Qb, jersey: 12, offset_yards: (0.0, -5.0), assignment: QbDropback(depth_yards: 6.5, is_run_handoff: false, handoff_slot: None)),
-                    (position: Rb, jersey: 24, offset_yards: (2.0, -5.2), assignment: Route(waypoints_yards: [(4.0, 2.0), (8.0, 5.0), (10.0, 7.0)])),
-                    (position: Te, jersey: 88, offset_yards: (4.4, -0.9), assignment: Route(waypoints_yards: [(0.0, 6.0), (-5.0, 12.0), (-8.0, 16.0)])),
-                    (position: Wr, jersey: 11, offset_yards: (-15.0, -0.7), assignment: Route(waypoints_yards: [(0.0, 5.0), (8.0, 11.0), (14.0, 15.0)])),
-                    (position: Wr, jersey: 81, offset_yards: (15.0, -0.7), assignment: Route(waypoints_yards: [(0.0, 5.0), (-8.0, 11.0), (-14.0, 15.0)])),
-                    (position: Wr, jersey: 19, offset_yards: (-8.5, -1.5), assignment: Route(waypoints_yards: [(-3.0, 3.0), (-6.0, 6.0), (-6.0, 11.0)])),
-                ],
-            ),
-        ),
-        (
-            id: "four_verticals",
-            name: "Four Verticals",
-            category: Pass,
-            formation: (
-                slots: [
-                    (position: C, jersey: 55, offset_yards: (0.0, -0.45), assignment: PassBlock(drop_depth_yards: 1.8)),
-                    (position: Lg, jersey: 66, offset_yards: (-1.45, -0.7), assignment: PassBlock(drop_depth_yards: 2.3)),
-                    (position: Rg, jersey: 68, offset_yards: (1.45, -0.7), assignment: PassBlock(drop_depth_yards: 2.3)),
-                    (position: Lt, jersey: 71, offset_yards: (-2.95, -1.0), assignment: PassBlock(drop_depth_yards: 3.6)),
-                    (position: Rt, jersey: 74, offset_yards: (2.95, -1.0), assignment: PassBlock(drop_depth_yards: 3.6)),
-                    (position: Qb, jersey: 12, offset_yards: (0.0, -5.2), assignment: QbDropback(depth_yards: 7.5, is_run_handoff: false, handoff_slot: None)),
-                    (position: Rb, jersey: 24, offset_yards: (-2.0, -5.2), assignment: Route(waypoints_yards: [(0.0, 2.5), (1.5, 6.0), (2.0, 8.0)])),
-                    (position: Te, jersey: 88, offset_yards: (4.6, -0.9), assignment: Route(waypoints_yards: [(0.5, 10.0), (0.0, 22.0), (0.0, 34.0)])),
-                    (position: Wr, jersey: 11, offset_yards: (-15.5, -0.7), assignment: Route(waypoints_yards: [(-0.5, 12.0), (-0.5, 25.0), (0.0, 38.0)])),
-                    (position: Wr, jersey: 81, offset_yards: (15.5, -0.7), assignment: Route(waypoints_yards: [(0.5, 12.0), (0.5, 25.0), (0.0, 38.0)])),
-                    (position: Wr, jersey: 19, offset_yards: (-7.5, -1.5), assignment: Route(waypoints_yards: [(1.0, 10.0), (1.5, 22.0), (2.0, 34.0)])),
-                ],
-            ),
-        ),
-        (
             id: "sweep_right",
             name: "Sweep Right",
+            formation_name: "Singleback",
+            description: "Perimeter toss sweep sealing the right edge for speed.",
             category: Run,
             formation: (
                 slots: [
@@ -81,8 +45,76 @@
             ),
         ),
         (
+            id: "counter_left",
+            name: "I-Form Counter",
+            formation_name: "I-Form",
+            description: "Fullback lead kick-out with RB hitting the left C-gap.",
+            category: Run,
+            formation: (
+                slots: [
+                    (position: C, jersey: 55, offset_yards: (0.0, -0.45), assignment: RunBlock(push_dir: (0.65, 0.75))),
+                    (position: Lg, jersey: 66, offset_yards: (-1.45, -0.65), assignment: RunBlock(push_dir: (0.60, 0.80))),
+                    (position: Rg, jersey: 68, offset_yards: (1.45, -0.65), assignment: RunBlock(push_dir: (0.75, 0.65))),
+                    (position: Lt, jersey: 71, offset_yards: (-2.95, -0.85), assignment: RunBlock(push_dir: (-0.85, 0.60))),
+                    (position: Rt, jersey: 74, offset_yards: (2.95, -0.85), assignment: RunBlock(push_dir: (0.65, 0.75))),
+                    (position: Qb, jersey: 12, offset_yards: (0.0, -3.2), assignment: QbDropback(depth_yards: 3.6, is_run_handoff: true, handoff_slot: Some(6))),
+                    (position: Rb, jersey: 24, offset_yards: (0.6, -6.8), assignment: BallCarrierRun(waypoints_yards: [(-2.0, -3.8), (-5.2, 0.5), (-6.8, 12.0), (-5.0, 32.0)])),
+                    (position: Fb, jersey: 44, offset_yards: (-0.5, -4.8), assignment: RunBlock(push_dir: (-0.80, 0.65))),
+                    (position: Te, jersey: 88, offset_yards: (-4.4, -0.9), assignment: RunBlock(push_dir: (-0.75, 0.70))),
+                    (position: Wr, jersey: 11, offset_yards: (-14.0, -0.8), assignment: RunBlock(push_dir: (0.45, 0.90))),
+                    (position: Wr, jersey: 81, offset_yards: (14.0, -0.8), assignment: RunBlock(push_dir: (-0.25, 0.95))),
+                ],
+            ),
+        ),
+        (
+            id: "power_dive",
+            name: "Goal Line Power",
+            formation_name: "I-Form Twin",
+            description: "Heavy twin-TE downhill power plunge for short yardage.",
+            category: Run,
+            formation: (
+                slots: [
+                    (position: C, jersey: 55, offset_yards: (0.0, -0.45), assignment: RunBlock(push_dir: (0.0, 1.0))),
+                    (position: Lg, jersey: 66, offset_yards: (-1.40, -0.65), assignment: RunBlock(push_dir: (-0.45, 0.90))),
+                    (position: Rg, jersey: 68, offset_yards: (1.40, -0.65), assignment: RunBlock(push_dir: (0.55, 0.85))),
+                    (position: Lt, jersey: 71, offset_yards: (-2.85, -0.85), assignment: RunBlock(push_dir: (-0.55, 0.85))),
+                    (position: Rt, jersey: 74, offset_yards: (2.85, -0.85), assignment: RunBlock(push_dir: (0.65, 0.80))),
+                    (position: Qb, jersey: 12, offset_yards: (0.0, -3.0), assignment: QbDropback(depth_yards: 3.4, is_run_handoff: true, handoff_slot: Some(6))),
+                    (position: Rb, jersey: 24, offset_yards: (0.0, -6.4), assignment: BallCarrierRun(waypoints_yards: [(0.4, -2.5), (1.0, 2.0), (1.2, 10.0), (0.0, 24.0)])),
+                    (position: Fb, jersey: 44, offset_yards: (0.5, -4.6), assignment: RunBlock(push_dir: (0.25, 0.96))),
+                    (position: Te, jersey: 88, offset_yards: (4.3, -0.85), assignment: RunBlock(push_dir: (0.70, 0.72))),
+                    (position: Te, jersey: 85, offset_yards: (-4.3, -0.85), assignment: RunBlock(push_dir: (-0.65, 0.76))),
+                    (position: Wr, jersey: 11, offset_yards: (11.5, -0.8), assignment: RunBlock(push_dir: (-0.30, 0.95))),
+                ],
+            ),
+        ),
+        (
+            id: "quick_slants",
+            name: "Quick Slants",
+            formation_name: "Shotgun",
+            description: "Fast-hitting double slants with RB flat checkdown.",
+            category: Pass,
+            formation: (
+                slots: [
+                    (position: C, jersey: 55, offset_yards: (0.0, -0.45), assignment: PassBlock(drop_depth_yards: 1.5)),
+                    (position: Lg, jersey: 66, offset_yards: (-1.45, -0.7), assignment: PassBlock(drop_depth_yards: 2.0)),
+                    (position: Rg, jersey: 68, offset_yards: (1.45, -0.7), assignment: PassBlock(drop_depth_yards: 2.0)),
+                    (position: Lt, jersey: 71, offset_yards: (-2.95, -1.0), assignment: PassBlock(drop_depth_yards: 3.2)),
+                    (position: Rt, jersey: 74, offset_yards: (2.95, -1.0), assignment: PassBlock(drop_depth_yards: 3.2)),
+                    (position: Qb, jersey: 12, offset_yards: (0.0, -5.0), assignment: QbDropback(depth_yards: 6.5, is_run_handoff: false, handoff_slot: None)),
+                    (position: Rb, jersey: 24, offset_yards: (2.0, -5.2), assignment: Route(waypoints_yards: [(4.0, 2.0), (8.0, 5.0), (10.0, 7.0)])),
+                    (position: Te, jersey: 88, offset_yards: (4.4, -0.9), assignment: Route(waypoints_yards: [(0.0, 6.0), (-5.0, 12.0), (-8.0, 16.0)])),
+                    (position: Wr, jersey: 11, offset_yards: (-15.0, -0.7), assignment: Route(waypoints_yards: [(0.0, 5.0), (8.0, 11.0), (14.0, 15.0)])),
+                    (position: Wr, jersey: 81, offset_yards: (15.0, -0.7), assignment: Route(waypoints_yards: [(0.0, 5.0), (-8.0, 11.0), (-14.0, 15.0)])),
+                    (position: Wr, jersey: 19, offset_yards: (-8.5, -1.5), assignment: Route(waypoints_yards: [(-3.0, 3.0), (-6.0, 6.0), (-6.0, 11.0)])),
+                ],
+            ),
+        ),
+        (
             id: "mesh_cross",
             name: "Mesh Crossing",
+            formation_name: "Shotgun",
+            description: "Underneath rub crossers that shred man coverage.",
             category: Pass,
             formation: (
                 slots: [
@@ -101,8 +133,76 @@
             ),
         ),
         (
+            id: "hb_swing_flat",
+            name: "HB Swing & Seam",
+            formation_name: "Spread",
+            description: "Quick RB swing outlet paired with TE seam & drag.",
+            category: Pass,
+            formation: (
+                slots: [
+                    (position: C, jersey: 55, offset_yards: (0.0, -0.45), assignment: PassBlock(drop_depth_yards: 1.5)),
+                    (position: Lg, jersey: 66, offset_yards: (-1.45, -0.7), assignment: PassBlock(drop_depth_yards: 2.0)),
+                    (position: Rg, jersey: 68, offset_yards: (1.45, -0.7), assignment: PassBlock(drop_depth_yards: 2.0)),
+                    (position: Lt, jersey: 71, offset_yards: (-2.95, -1.0), assignment: PassBlock(drop_depth_yards: 3.1)),
+                    (position: Rt, jersey: 74, offset_yards: (2.95, -1.0), assignment: PassBlock(drop_depth_yards: 3.1)),
+                    (position: Qb, jersey: 12, offset_yards: (0.0, -5.0), assignment: QbDropback(depth_yards: 6.2, is_run_handoff: false, handoff_slot: None)),
+                    (position: Rb, jersey: 24, offset_yards: (-2.2, -5.2), assignment: Route(waypoints_yards: [(-7.5, 0.5), (-12.5, 4.0), (-13.0, 14.0)])),
+                    (position: Te, jersey: 88, offset_yards: (4.4, -0.9), assignment: Route(waypoints_yards: [(0.5, 8.0), (0.0, 18.0), (-2.0, 26.0)])),
+                    (position: Wr, jersey: 11, offset_yards: (-15.0, -0.7), assignment: Route(waypoints_yards: [(0.0, 14.0), (0.0, 28.0)])),
+                    (position: Wr, jersey: 81, offset_yards: (15.0, -0.7), assignment: Route(waypoints_yards: [(0.0, 7.0), (-7.0, 9.0), (-14.0, 11.0)])),
+                    (position: Wr, jersey: 19, offset_yards: (8.5, -1.5), assignment: Route(waypoints_yards: [(0.0, 10.0), (5.0, 14.0), (7.0, 15.0)])),
+                ],
+            ),
+        ),
+        (
+            id: "curl_flats",
+            name: "Curl Flats",
+            formation_name: "Singleback",
+            description: "Crisp 10-yard outside curls attacking soft zone cushions.",
+            category: Pass,
+            formation: (
+                slots: [
+                    (position: C, jersey: 55, offset_yards: (0.0, -0.45), assignment: PassBlock(drop_depth_yards: 1.6)),
+                    (position: Lg, jersey: 66, offset_yards: (-1.45, -0.7), assignment: PassBlock(drop_depth_yards: 2.1)),
+                    (position: Rg, jersey: 68, offset_yards: (1.45, -0.7), assignment: PassBlock(drop_depth_yards: 2.1)),
+                    (position: Lt, jersey: 71, offset_yards: (-2.95, -1.0), assignment: PassBlock(drop_depth_yards: 3.3)),
+                    (position: Rt, jersey: 74, offset_yards: (2.95, -1.0), assignment: PassBlock(drop_depth_yards: 3.3)),
+                    (position: Qb, jersey: 12, offset_yards: (0.0, -4.6), assignment: QbDropback(depth_yards: 6.8, is_run_handoff: false, handoff_slot: None)),
+                    (position: Rb, jersey: 24, offset_yards: (0.0, -6.2), assignment: Route(waypoints_yards: [(-6.0, 2.0), (-11.0, 4.0), (-12.5, 6.0)])),
+                    (position: Te, jersey: 88, offset_yards: (4.4, -0.9), assignment: Route(waypoints_yards: [(4.0, 3.0), (8.5, 4.5), (10.5, 6.0)])),
+                    (position: Wr, jersey: 11, offset_yards: (-15.0, -0.7), assignment: Route(waypoints_yards: [(0.0, 11.0), (2.5, 9.0), (3.0, 8.5)])),
+                    (position: Wr, jersey: 81, offset_yards: (15.0, -0.7), assignment: Route(waypoints_yards: [(0.0, 11.0), (-2.5, 9.0), (-3.0, 8.5)])),
+                    (position: Wr, jersey: 19, offset_yards: (-7.5, -1.5), assignment: Route(waypoints_yards: [(1.5, 8.0), (6.0, 14.0), (9.0, 18.0)])),
+                ],
+            ),
+        ),
+        (
+            id: "four_verticals",
+            name: "Four Verticals",
+            formation_name: "Shotgun",
+            description: "Four vertical streaks stretching Cover 2 & Cover 3 deep.",
+            category: Pass,
+            formation: (
+                slots: [
+                    (position: C, jersey: 55, offset_yards: (0.0, -0.45), assignment: PassBlock(drop_depth_yards: 1.8)),
+                    (position: Lg, jersey: 66, offset_yards: (-1.45, -0.7), assignment: PassBlock(drop_depth_yards: 2.3)),
+                    (position: Rg, jersey: 68, offset_yards: (1.45, -0.7), assignment: PassBlock(drop_depth_yards: 2.3)),
+                    (position: Lt, jersey: 71, offset_yards: (-2.95, -1.0), assignment: PassBlock(drop_depth_yards: 3.6)),
+                    (position: Rt, jersey: 74, offset_yards: (2.95, -1.0), assignment: PassBlock(drop_depth_yards: 3.6)),
+                    (position: Qb, jersey: 12, offset_yards: (0.0, -5.2), assignment: QbDropback(depth_yards: 7.5, is_run_handoff: false, handoff_slot: None)),
+                    (position: Rb, jersey: 24, offset_yards: (-2.0, -5.2), assignment: Route(waypoints_yards: [(0.0, 2.5), (1.5, 6.0), (2.0, 8.0)])),
+                    (position: Te, jersey: 88, offset_yards: (4.6, -0.9), assignment: Route(waypoints_yards: [(0.5, 10.0), (0.0, 22.0), (0.0, 34.0)])),
+                    (position: Wr, jersey: 11, offset_yards: (-15.5, -0.7), assignment: Route(waypoints_yards: [(-0.5, 12.0), (-0.5, 25.0), (0.0, 38.0)])),
+                    (position: Wr, jersey: 81, offset_yards: (15.5, -0.7), assignment: Route(waypoints_yards: [(0.5, 12.0), (0.5, 25.0), (0.0, 38.0)])),
+                    (position: Wr, jersey: 19, offset_yards: (-7.5, -1.5), assignment: Route(waypoints_yards: [(1.0, 10.0), (1.5, 22.0), (2.0, 34.0)])),
+                ],
+            ),
+        ),
+        (
             id: "pa_post",
             name: "PA Deep Post",
+            formation_name: "Singleback",
+            description: "Max-protect play-action bomb targeting the deep post.",
             category: Pass,
             formation: (
                 slots: [
@@ -121,8 +221,54 @@
             ),
         ),
         (
+            id: "corner_flood",
+            name: "Corner Flood",
+            formation_name: "Trips Right",
+            description: "Classic 3-level sideline flood: flat, intermediate out, deep corner.",
+            category: Pass,
+            formation: (
+                slots: [
+                    (position: C, jersey: 55, offset_yards: (0.0, -0.45), assignment: PassBlock(drop_depth_yards: 1.7)),
+                    (position: Lg, jersey: 66, offset_yards: (-1.45, -0.7), assignment: PassBlock(drop_depth_yards: 2.2)),
+                    (position: Rg, jersey: 68, offset_yards: (1.45, -0.7), assignment: PassBlock(drop_depth_yards: 2.2)),
+                    (position: Lt, jersey: 71, offset_yards: (-2.95, -1.0), assignment: PassBlock(drop_depth_yards: 3.4)),
+                    (position: Rt, jersey: 74, offset_yards: (2.95, -1.0), assignment: PassBlock(drop_depth_yards: 3.4)),
+                    (position: Qb, jersey: 12, offset_yards: (0.0, -5.0), assignment: QbDropback(depth_yards: 7.0, is_run_handoff: false, handoff_slot: None)),
+                    (position: Rb, jersey: 24, offset_yards: (-2.0, -5.2), assignment: PassBlock(drop_depth_yards: 2.0)),
+                    (position: Te, jersey: 88, offset_yards: (4.4, -0.9), assignment: Route(waypoints_yards: [(4.5, 3.0), (10.5, 5.0), (13.0, 6.5)])),
+                    (position: Wr, jersey: 11, offset_yards: (-15.0, -0.7), assignment: Route(waypoints_yards: [(0.0, 11.0), (8.0, 13.0), (15.0, 15.0)])),
+                    (position: Wr, jersey: 81, offset_yards: (15.5, -0.7), assignment: Route(waypoints_yards: [(0.0, 12.0), (0.0, 26.0), (0.0, 36.0)])),
+                    (position: Wr, jersey: 19, offset_yards: (9.5, -1.5), assignment: Route(waypoints_yards: [(0.0, 10.0), (6.0, 18.0), (10.5, 24.0)])),
+                ],
+            ),
+        ),
+        (
+            id: "hail_mary",
+            name: "Hail Mary",
+            formation_name: "Empty Spread",
+            description: "All-out 5-receiver end-zone bomb for desperate moments.",
+            category: Pass,
+            formation: (
+                slots: [
+                    (position: C, jersey: 55, offset_yards: (0.0, -0.45), assignment: PassBlock(drop_depth_yards: 2.0)),
+                    (position: Lg, jersey: 66, offset_yards: (-1.45, -0.7), assignment: PassBlock(drop_depth_yards: 2.5)),
+                    (position: Rg, jersey: 68, offset_yards: (1.45, -0.7), assignment: PassBlock(drop_depth_yards: 2.5)),
+                    (position: Lt, jersey: 71, offset_yards: (-2.95, -1.0), assignment: PassBlock(drop_depth_yards: 3.8)),
+                    (position: Rt, jersey: 74, offset_yards: (2.95, -1.0), assignment: PassBlock(drop_depth_yards: 3.8)),
+                    (position: Qb, jersey: 12, offset_yards: (0.0, -5.5), assignment: QbDropback(depth_yards: 8.2, is_run_handoff: false, handoff_slot: None)),
+                    (position: Rb, jersey: 24, offset_yards: (-6.0, -1.6), assignment: Route(waypoints_yards: [(0.0, 14.0), (3.0, 32.0), (4.0, 48.0)])),
+                    (position: Te, jersey: 88, offset_yards: (5.2, -0.9), assignment: Route(waypoints_yards: [(1.0, 15.0), (2.0, 34.0), (2.0, 48.0)])),
+                    (position: Wr, jersey: 11, offset_yards: (-16.0, -0.7), assignment: Route(waypoints_yards: [(1.0, 16.0), (5.0, 35.0), (8.0, 50.0)])),
+                    (position: Wr, jersey: 81, offset_yards: (16.0, -0.7), assignment: Route(waypoints_yards: [(-1.0, 16.0), (-5.0, 35.0), (-8.0, 50.0)])),
+                    (position: Wr, jersey: 19, offset_yards: (10.5, -1.5), assignment: Route(waypoints_yards: [(0.0, 16.0), (-1.0, 34.0), (-2.0, 48.0)])),
+                ],
+            ),
+        ),
+        (
             id: "kickoff",
             name: "Kickoff",
+            formation_name: "Special Teams",
+            description: "Full 11-man kickoff coverage lanes.",
             category: SpecialTeams,
             formation: (
                 slots: [
@@ -143,6 +289,8 @@
         (
             id: "punt",
             name: "Punt",
+            formation_name: "Special Teams",
+            description: "Flip field position with high-hangtime punt coverage.",
             category: SpecialTeams,
             formation: (
                 slots: [
@@ -163,6 +311,8 @@
         (
             id: "field_goal",
             name: "Field Goal / PAT",
+            formation_name: "Special Teams",
+            description: "Protected placekick through the uprights.",
             category: SpecialTeams,
             formation: (
                 slots: [

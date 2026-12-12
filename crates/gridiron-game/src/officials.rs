@@ -16,6 +16,7 @@ impl Plugin for OfficialsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<RefereeVisualAssets>()
             .add_systems(Startup, (init_referee_visuals, spawn_officiating_crew, spawn_chain_gang).chain())
+            .add_systems(OnEnter(PlayPhase::PlayCall), position_crew_presnap)
             .add_systems(OnEnter(PlayPhase::PreSnap), position_crew_presnap)
             .add_systems(
                 Update,
@@ -675,8 +676,11 @@ fn update_officiating_crew_ai(
             }
         }
 
-        // During MatchSetup or PreSnap (e.g. if user changes play), smoothly settle onto pre-snap marks
-        if matches!(cur_phase, PlayPhase::MatchSetup | PlayPhase::PreSnap) {
+        // During MatchSetup, PlayCall (huddle), or PreSnap, smoothly settle onto pre-snap marks
+        if matches!(
+            cur_phase,
+            PlayPhase::MatchSetup | PlayPhase::PlayCall | PlayPhase::PreSnap
+        ) {
             let (target, look_t) = presnap_official_pose(off.role, &match_state.rules);
             let to_t = Vec3::new(target.x - tf.translation.x, 0.0, target.z - tf.translation.z);
             let d = to_t.length();

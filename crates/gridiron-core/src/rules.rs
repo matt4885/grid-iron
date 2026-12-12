@@ -937,6 +937,18 @@ impl GameRulesState {
                     if offense_yard <= 0.0 {
                         return self.resolve_safety(offense);
                     }
+                    if prev_snap.is_kick_play() {
+                        self.clock.clock_running = false;
+                        self.set_scrimmage(offense, offense_yard.clamp(1.0, 99.0));
+                        return PlayResolution {
+                            headline: format!("MUFFED KICK! RECOVERED BY {}!", offense.label()),
+                            yards_gained: 0.0,
+                            first_down: true,
+                            turnover: true,
+                            scored_points: 0,
+                            scoring_team: None,
+                        };
+                    }
                     self.clock.clock_running = true;
                     self.advance_down(offense_yard, "FUMBLE RECOVERED BY OFFENSE")
                 } else {

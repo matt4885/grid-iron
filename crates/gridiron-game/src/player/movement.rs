@@ -6,8 +6,8 @@ use crate::ball::{BallState, Football};
 use crate::field::MatchState;
 use crate::player::ragdoll::ActivateRagdollMessage;
 use crate::player::{
-    angle_diff, horizontal_dir_to_yaw, is_qb_pocket_mode, DiveKind, FootballPlayer, PlayPhase,
-    PlayerControlIntent,
+    angle_diff, horizontal_dir_to_yaw, is_qb_pocket_mode, DiveKind, FootballPlayer,
+    HuddleBreakTarget, PlayPhase, PlayerControlIntent,
 };
 
 /// Physics-driven locomotion in `FixedUpdate` using Avian3D `Forces`,
@@ -26,6 +26,7 @@ pub fn apply_player_locomotion(
         &mut PlayerControlIntent,
         &mut Transform,
         Forces,
+        Option<&mut HuddleBreakTarget>,
     )>,
 ) {
     let dt = time.delta_secs();
@@ -45,15 +46,16 @@ pub fn apply_player_locomotion(
     let dead_positions: Vec<(Entity, TeamSide, Vec3)> = if cur_phase == PlayPhase::PlayDead {
         query
             .iter()
-            .filter(|(_, p, _, _, _)| !p.ragdoll_active && !p.knocked_down)
-            .map(|(e, p, _, tf, _)| (e, p.team, tf.translation))
+            .filter(|(_, p, _, _, _, _)| !p.ragdoll_active && !p.knocked_down)
+            .map(|(e, p, _, tf, _, _)| (e, p.team, tf.translation))
             .collect()
     } else {
         Vec::new()
     };
 
-    for (entity, mut player, mut intent, mut tf, mut forces) in &mut query {
+    for (entity, mut player, mut intent, mut tf, mut forces, break_target_opt) in &mut query {
         player.action_cooldown = (player.action_cooldown - dt).max(0.0);
+        player.jump_timer = (player.jump_timer - dt).max(0.0);
         player.stagger_timer = (player.stagger_timer - dt).max(0.0);
         player.shed_timer = (player.shed_timer - dt).max(0.0);
         player.rush_move_timer = (player.rush_move_timer - dt).max(0.0);
@@ -61,25 +63,112 @@ pub fn apply_player_locomotion(
         player.throw_release_timer = (player.throw_release_timer - dt).max(0.0);
         player.getup_timer = (player.getup_timer - dt).max(0.0);
 
-        if matches!(cur_phase, PlayPhase::PreSnap | PlayPhase::MatchSetup) {
+        if matches!(
+            cur_phase,
+            PlayPhase::PlayCall | PlayPhase::PreSnap | PlayPhase::MatchSetup
+        ) {
             player.dive_kind = None;
             player.dive_timer = 0.0;
             player.ai_throw_windup_timer = 0.0;
             player.ai_pending_throw_vel = None;
-            if cur_phase == PlayPhase::PreSnap && !player.ragdoll_active {
-                let move_in = Vec3::new(intent.move_dir.x, 0.0, intent.move_dir.z);
-                if move_in.length_squared() > 0.002 {
-                    let desired = move_in.clamp_length_max(0.5) * 4.5;
-                    let cur = forces.linear_velocity();
-                    forces.linear_velocity_mut().x = cur.x * 0.6 + desired.x * 0.4;
-                    forces.linear_velocity_mut().z = cur.z * 0.6 + desired.z * 0.4;
+            if cur_phase == PlayPhase::PlayCall {
+                forces.linear_velocity_mut().x *= 0.35;
+                forces.linear_velocity_mut().z *= 0.35;
+            } else if cur_phase == PlayPhase::PreSnap && !player.ragdoll_active {
+                if let Some(mut bt) = break_target_opt {
+                    if !bt.arrived {
+                        bt.elapsed += dt;
+                        let to_dest =
+                            Vec3::new(bt.dest.x - tf.translation.x, 0.0, bt.dest.z - tf.translation.z);
+                        let dist = to_dest.length();
+
+                        if bt.user_controlled {
+                            // Human player walks/jogs freely to their formation spot with WASD!
+                            let move_in = Vec3::new(intent.move_dir.x, 0.0, intent.move_dir.z);
+                            let move_mag = move_in.length().min(1.0);
+                            if move_mag > 0.01 {
+                                let walk_speed = if intent.sprint { 6.8 } else { 4.8 };
+                                let dir = move_in / move_in.length();
+                                let desired = dir * (walk_speed * move_mag);
+                                let cur = forces.linear_velocity();
+                                forces.linear_velocity_mut().x = cur.x * 0.45 + desired.x * 0.55;
+                                forces.linear_velocity_mut().z = cur.z * 0.45 + desired.z * 0.55;
+                                let yaw_t = horizontal_dir_to_yaw(dir);
+                                let diff = angle_diff(player.facing_yaw, yaw_t);
+                                player.facing_yaw += diff.clamp(-11.0 * dt, 11.0 * dt);
+                                tf.rotation = Quat::from_rotation_y(player.facing_yaw);
+                            } else {
+                                forces.linear_velocity_mut().x *= 0.55;
+                                forces.linear_velocity_mut().z *= 0.55;
+                                let look = Vec3::new(intent.look_dir.x, 0.0, intent.look_dir.z)
+                                    .normalize_or_zero();
+                                if look.length_squared() > 0.01 {
+                                    let yaw_t = horizontal_dir_to_yaw(look);
+                                    let diff = angle_diff(player.facing_yaw, yaw_t);
+                                    player.facing_yaw += diff.clamp(-9.0 * dt, 9.0 * dt);
+                                    tf.rotation = Quat::from_rotation_y(player.facing_yaw);
+                                }
+                            }
+                            if dist <= 0.85 {
+                                bt.arrived = true;
+                            }
+                        } else if bt.elapsed < bt.start_delay {
+                            forces.linear_velocity_mut().x *= 0.5;
+                            forces.linear_velocity_mut().z *= 0.5;
+                            if dist > 0.1 {
+                                let yaw_t = horizontal_dir_to_yaw(to_dest / dist);
+                                let diff = angle_diff(player.facing_yaw, yaw_t);
+                                player.facing_yaw += diff.clamp(-9.0 * dt, 9.0 * dt);
+                                tf.rotation = Quat::from_rotation_y(player.facing_yaw);
+                            }
+                        } else if dist <= 0.22 {
+                            tf.translation.x = bt.dest.x;
+                            tf.translation.z = bt.dest.z;
+                            forces.linear_velocity_mut().x = 0.0;
+                            forces.linear_velocity_mut().z = 0.0;
+                            let diff = angle_diff(player.facing_yaw, bt.final_yaw);
+                            if diff.abs() <= 0.08 {
+                                player.facing_yaw = bt.final_yaw;
+                                bt.arrived = true;
+                            } else {
+                                player.facing_yaw += diff.clamp(-12.5 * dt, 12.5 * dt);
+                            }
+                            tf.rotation = Quat::from_rotation_y(player.facing_yaw);
+                        } else {
+                            let dir = to_dest / dist;
+                            let ease_spd = bt.jog_speed * (dist / 1.15).clamp(0.42, 1.0);
+                            let desired = dir * ease_spd;
+                            let cur = forces.linear_velocity();
+                            forces.linear_velocity_mut().x = cur.x * 0.45 + desired.x * 0.55;
+                            forces.linear_velocity_mut().z = cur.z * 0.45 + desired.z * 0.55;
+                            let yaw_t = horizontal_dir_to_yaw(dir);
+                            let diff = angle_diff(player.facing_yaw, yaw_t);
+                            player.facing_yaw += diff.clamp(-11.0 * dt, 11.0 * dt);
+                            tf.rotation = Quat::from_rotation_y(player.facing_yaw);
+                        }
+                    } else {
+                        forces.linear_velocity_mut().x *= 0.5;
+                        forces.linear_velocity_mut().z *= 0.5;
+                    }
                 } else {
-                    forces.linear_velocity_mut().x *= 0.6;
-                    forces.linear_velocity_mut().z *= 0.6;
+                    let move_in = Vec3::new(intent.move_dir.x, 0.0, intent.move_dir.z);
+                    let move_mag = move_in.length().min(1.0);
+                    if move_mag > 0.01 {
+                        let shift_speed = if intent.sprint { 6.8 } else { 4.8 };
+                        let dir = move_in / move_in.length();
+                        let desired = dir * (shift_speed * move_mag);
+                        let cur = forces.linear_velocity();
+                        forces.linear_velocity_mut().x = cur.x * 0.45 + desired.x * 0.55;
+                        forces.linear_velocity_mut().z = cur.z * 0.45 + desired.z * 0.55;
+                    } else {
+                        forces.linear_velocity_mut().x *= 0.55;
+                        forces.linear_velocity_mut().z *= 0.55;
+                    }
                 }
             }
             intent.action_shove_or_tackle = false;
             intent.action_dive = false;
+            intent.action_jump = false;
             intent.requested_dive_kind = None;
             continue;
         }
@@ -90,6 +179,7 @@ pub fn apply_player_locomotion(
             player.ai_pending_throw_vel = None;
             intent.action_shove_or_tackle = false;
             intent.action_dive = false;
+            intent.action_jump = false;
             intent.requested_dive_kind = None;
             continue;
         }
@@ -119,6 +209,7 @@ pub fn apply_player_locomotion(
             }
             intent.action_shove_or_tackle = false;
             intent.action_dive = false;
+            intent.action_jump = false;
             intent.requested_dive_kind = None;
             continue;
         }
@@ -155,6 +246,7 @@ pub fn apply_player_locomotion(
             }
             intent.action_shove_or_tackle = false;
             intent.action_dive = false;
+            intent.action_jump = false;
             intent.requested_dive_kind = None;
             continue;
         }
@@ -164,6 +256,7 @@ pub fn apply_player_locomotion(
             forces.linear_velocity_mut().x *= 0.78;
             forces.linear_velocity_mut().z *= 0.78;
             intent.action_dive = false;
+            intent.action_jump = false;
             intent.requested_dive_kind = None;
             continue;
         }
@@ -219,6 +312,19 @@ pub fn apply_player_locomotion(
 
         let mass = attrs.mass_kg;
         forces.apply_force(clamped_accel * mass);
+
+        // Athletic vertical jump for high-point catches & pass bats (real Avian3D gravity arc!)
+        let standing_center_y = 1.88 * player.build_scale.y * 0.5;
+        let is_grounded = tf.translation.y <= standing_center_y + 0.14 && cur_vel.y.abs() < 1.35;
+        if intent.action_jump && is_grounded && player.action_cooldown <= 0.0 {
+            let jump_vy = (3.45 + (attrs.agility / 100.0) * 1.15).clamp(3.6, 4.65);
+            let boost_up = (jump_vy - cur_vel.y.max(0.0)).max(2.6);
+            forces.apply_linear_impulse(Vec3::Y * (boost_up * mass));
+            player.jump_timer = 0.65;
+            player.action_cooldown = 0.85;
+            intent.action_dive = false;
+        }
+        intent.action_jump = false;
 
         // Launch low, athletic horizontal Dive (`Catch`, `Tackle`, or `Yardage`)!
         if intent.action_dive && player.action_cooldown <= 0.0 {

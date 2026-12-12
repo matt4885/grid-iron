@@ -6,9 +6,9 @@ use rand::Rng;
 use crate::ball::{BallState, Football, PlayDeadMessage};
 use crate::field::MatchState;
 use crate::officiating::{OfficiatingEventMessage, OfficiatingState};
-use crate::play::PlayClock;
+use crate::play::{LivePlayStatTracker, PlayClock, StatPlayerRef};
 use crate::player::ragdoll::{ActivateRagdollMessage, ActiveRagdoll, RagdollPart};
-use crate::player::{DiveKind, FootballPlayer, PlayPhase, PlayerControlIntent};
+use crate::player::{DiveKind, FootballPlayer, PlayPhase, PlayerControlIntent, TurnoverGainKind};
 
 /// Physics-driven OL/DL blocking engagements (with pancake ragdolls!), two-stage wrap-and-tumble
 /// articulated ragdoll tackling, and NFL Rule 7 Down-by-Contact detection in `FixedUpdate`.
@@ -18,6 +18,7 @@ pub fn apply_blocking_and_tackling(
     match_state: Res<MatchState>,
     play_clock: Res<PlayClock>,
     officiating: Res<OfficiatingState>,
+    mut stat_tracker: ResMut<LivePlayStatTracker>,
     mut ball_state: ResMut<BallState>,
     mut play_dead_writer: MessageWriter<PlayDeadMessage>,
     mut ragdoll_writer: MessageWriter<ActivateRagdollMessage>,
@@ -75,6 +76,7 @@ pub fn apply_blocking_and_tackling(
         cooldown: f32,
         is_lineman: bool,
         is_qb: bool,
+        has_thrown_or_handed_off: bool,
         is_eligible_receiver: bool,
         is_blocking_role: bool,
         is_pass_blocker: bool,
@@ -116,6 +118,7 @@ pub fn apply_blocking_and_tackling(
                 cooldown: p.action_cooldown,
                 is_lineman: p.position.is_offensive_line() || p.position.is_defensive_line(),
                 is_qb: p.position == gridiron_core::Position::Qb,
+                has_thrown_or_handed_off: p.has_thrown_or_handed_off,
                 is_eligible_receiver: p.position.is_eligible_receiver(),
                 is_blocking_role: matches!(
                     p.assignment,
@@ -208,12 +211,44 @@ pub fn apply_blocking_and_tackling(
         }
 
         if carrier_down_ready {
+            // Credit the primary tackler (wrapper or nearest opponent to the downed ball carrier)
+            let carrier_team = players.get(ce).ok().map(|(_, cp, _, _, _, _)| cp.team);
+            if let Some(ct) = carrier_team {
+                let tackler_e = players
+                    .get(ce)
+                    .ok()
+                    .and_then(|(_, cp, _, _, _, _)| cp.wrapped_by.first().copied())
+                    .or_else(|| {
+                        snaps
+                            .iter()
+                            .filter(|s| s.team != ct)
+                            .min_by(|a, b| {
+                                a.pos
+                                    .distance_squared(carrier_pos)
+                                    .total_cmp(&b.pos.distance_squared(carrier_pos))
+                            })
+                            .map(|s| s.entity)
+                    });
+                if let Some(te) = tackler_e {
+                    if let Ok((_, tp, _, _, _, _)) = players.get(te) {
+                        stat_tracker.tackler = Some(StatPlayerRef::from_player(tp));
+                    }
+                }
+            }
+
             if let Ok((_, cp, _, ctf, _, _)) = players.get(ce) {
                 let cur_yard = z_to_offense_yard(ctf.translation.z, possession);
                 let spot_yard = cp.best_forward_yard.unwrap_or(cur_yard);
                 let outcome = if cp.team == possession {
-                    PlayOutcome::TackledAt {
-                        offense_yard: spot_yard,
+                    if cp.turnover_gain_kind == TurnoverGainKind::FumbleRecovery {
+                        PlayOutcome::FumbleRecoveredAt {
+                            recovering_team: cp.team,
+                            offense_yard: spot_yard,
+                        }
+                    } else {
+                        PlayOutcome::TackledAt {
+                            offense_yard: spot_yard,
+                        }
                     }
                 } else {
                     let raw_recv_yd = 100.0 - spot_yard;
@@ -223,9 +258,14 @@ pub fn apply_blocking_and_tackling(
                             cp.exited_own_endzone,
                             is_kick_return,
                         )
-                    } else if is_kick_return {
+                    } else if is_kick_return && cp.turnover_gain_kind == TurnoverGainKind::None {
                         PlayOutcome::KickReturnDownAt {
                             receiving_offense_yard: raw_recv_yd.clamp(1.0, 99.0),
+                        }
+                    } else if cp.turnover_gain_kind == TurnoverGainKind::FumbleRecovery {
+                        PlayOutcome::FumbleRecoveredAt {
+                            recovering_team: cp.team,
+                            offense_yard: spot_yard,
                         }
                     } else {
                         PlayOutcome::InterceptionAt {
@@ -252,6 +292,13 @@ pub fn apply_blocking_and_tackling(
         .iter()
         .find(|s| s.team == possession && s.is_qb)
         .map(|s| s.pos);
+    let qb_holds_ball = carrier_entity
+        .is_some_and(|ce| snaps.iter().any(|s| s.entity == ce && s.is_qb));
+    let qb_has_thrown = officiating.ledger.qb_release_time.is_some()
+        || officiating.ledger.pass_in_flight
+        || snaps
+            .iter()
+            .any(|s| s.team == possession && s.is_qb && s.has_thrown_or_handed_off);
     let carrier_past_los = carrier_entity
         .and_then(|ce| snaps.iter().find(|s| s.entity == ce))
         .is_some_and(|c| {
@@ -366,10 +413,16 @@ pub fn apply_blocking_and_tackling(
                             });
                         }
 
-                        // Big high hit-stick can jar a live fumble!
-                        if !is_diving_tackle && closing_speed > 6.0 {
+                        // Rare big high hit-stick can jar a live fumble (~2-4% on violent full-sprint hits!)
+                        if !is_diving_tackle && closing_speed > 8.8 && hit_momentum > 1050.0 {
                             let mut rng = rand::rng();
-                            if rng.random::<f32>() < 0.18 {
+                            let fumble_prob = if carrier.is_qb {
+                                0.045
+                            } else {
+                                (0.035 - (carrier.attrs.strength - 75.0).max(0.0) * 0.0007)
+                                    .clamp(0.018, 0.038)
+                            };
+                            if rng.random::<f32>() < fumble_prob {
                                 cause_fumble_team = Some(carrier.team);
                             }
                         }
@@ -395,26 +448,78 @@ pub fn apply_blocking_and_tackling(
 
                 // Only engage trench blocking when at least one player is an actual blocker
                 // (or an offensive player downfield blocking for a live ball carrier past LOS).
-                // WRs running pass routes against DBs stay fluid and NEVER get glued into BlockEngage!
-                let active_trench_block = a.shed_timer <= 0.0
+                // WRs running pass routes against DBs stay fluid and NEVER get glued into BlockEngage,
+                // and a QB who has already released the ball is never dragged into trench blocking!
+                let involves_post_throw_qb = qb_has_thrown && (a.is_qb || b.is_qb);
+                let active_trench_block = !involves_post_throw_qb
+                    && a.shed_timer <= 0.0
                     && b.shed_timer <= 0.0
                     && (a.is_blocking_role
                         || b.is_blocking_role
                         || (carrier_past_los && !pass_airborne));
 
                 if !active_trench_block {
-                    // Check blatant Pass Interference (only if ball is still > 2.8 m away — playing the ball is legal!)
-                    // or Roughing the Passer against an unblocked QB!
-                    let a_blatant_pi = pass_airborne
+                    // Check blatant Pass Interference ONLY on receivers near the targeted pass (3.2..11.0m
+                    // from ball — never decoy WRs across the field or bang-bang plays on the ball!)
+                    // Requires a deliberate shove/hit OR an extreme high-speed non-ball-playing collision.
+                    let b_ball_dist = b.pos.distance(ball_world_pos);
+                    let a_ball_dist = a.pos.distance(ball_world_pos);
+                    let a_to_ball = Vec3::new(
+                        ball_world_pos.x - a.pos.x,
+                        0.0,
+                        ball_world_pos.z - a.pos.z,
+                    )
+                    .normalize_or_zero();
+                    let b_to_ball = Vec3::new(
+                        ball_world_pos.x - b.pos.x,
+                        0.0,
+                        ball_world_pos.z - b.pos.z,
+                    )
+                    .normalize_or_zero();
+                    let a_playing_ball = a.forward.dot(a_to_ball) > 0.45;
+                    let b_playing_ball = b.forward.dot(b_to_ball) > 0.45;
+
+                    let mut rng = rand::rng();
+                    let a_deliberate_pi = pass_airborne
                         && b.is_eligible_receiver
-                        && b.pos.distance(ball_world_pos) > 2.8
-                        && ((a.shove && a.cooldown <= 0.0) || (closing > 4.6 && dist < 0.90));
-                    let b_blatant_pi = pass_airborne
+                        && b_ball_dist > 3.2
+                        && b_ball_dist < 11.0
+                        && a.shove
+                        && a.cooldown <= 0.0
+                        && rng.random::<f32>() < 0.65;
+                    let a_collision_pi = pass_airborne
+                        && b.is_eligible_receiver
+                        && b_ball_dist > 3.4
+                        && b_ball_dist < 9.5
+                        && !a_playing_ball
+                        && closing > 8.2
+                        && dist < 0.72
+                        && rng.random::<f32>() < 0.08;
+                    let a_blatant_pi = a_deliberate_pi || a_collision_pi;
+
+                    let b_deliberate_pi = pass_airborne
                         && a.is_eligible_receiver
-                        && a.pos.distance(ball_world_pos) > 2.8
-                        && ((b.shove && b.cooldown <= 0.0) || (closing > 4.6 && dist < 0.90));
-                    let a_hits_qb = b.is_qb && ((a.shove && a.cooldown <= 0.0) || (closing > 2.6 && dist < 1.05));
-                    let b_hits_qb = a.is_qb && ((b.shove && b.cooldown <= 0.0) || (closing > 2.6 && dist < 1.05));
+                        && a_ball_dist > 3.2
+                        && a_ball_dist < 11.0
+                        && b.shove
+                        && b.cooldown <= 0.0
+                        && rng.random::<f32>() < 0.65;
+                    let b_collision_pi = pass_airborne
+                        && a.is_eligible_receiver
+                        && a_ball_dist > 3.4
+                        && a_ball_dist < 9.5
+                        && !b_playing_ball
+                        && closing > 8.2
+                        && dist < 0.72
+                        && rng.random::<f32>() < 0.08;
+                    let b_blatant_pi = b_deliberate_pi || b_collision_pi;
+
+                    let a_hits_qb = b.is_qb
+                        && ((a.shove && a.cooldown <= 0.0 && dist < 1.05)
+                            || (closing > 3.8 && dist < 0.92));
+                    let b_hits_qb = a.is_qb
+                        && ((b.shove && b.cooldown <= 0.0 && dist < 1.05)
+                            || (closing > 3.8 && dist < 0.92));
 
                     if a_blatant_pi || a_hits_qb {
                         off_writer.write(OfficiatingEventMessage(PlayEvent::PlayerHardContact {
@@ -501,7 +606,13 @@ pub fn apply_blocking_and_tackling(
                     (None, None, Vec3::ZERO)
                 };
                 if let (Some(rusher), Some(blocker)) = (rusher_opt, blocker_opt) {
-                    if rusher.rush_move_timer <= 0.0 && play_clock.live_elapsed > 0.75 {
+                    // Only fire pass-rush swim/rip/spin shed impulses while the QB still has the ball!
+                    // Once the QB throws or hands off, DL must NOT be catapulted into the passer.
+                    if qb_holds_ball
+                        && !qb_has_thrown
+                        && rusher.rush_move_timer <= 0.0
+                        && play_clock.live_elapsed > 0.75
+                    {
                         let mut rng = rand::rng();
                         let dl_skill = (rusher.attrs.strength + rusher.attrs.agility + rusher.attrs.tackle_power) / 3.0;
                         let ol_skill = (blocker.attrs.block_power + blocker.attrs.strength) / 2.0;
@@ -536,7 +647,11 @@ pub fn apply_blocking_and_tackling(
                     && (b.shove || closing > 3.0);
 
                 // Roughing the Passer check if a blocker/rusher slams the QB after release
-                if b.is_qb && (a_pancakes_b || (a.shove && a.cooldown <= 0.0) || closing > 2.6) {
+                if b.is_qb
+                    && (a_pancakes_b
+                        || (a.shove && a.cooldown <= 0.0 && dist < 1.05)
+                        || (closing > 3.8 && dist < 0.92))
+                {
                     off_writer.write(OfficiatingEventMessage(PlayEvent::PlayerHardContact {
                         hitter_team: a.team,
                         victim_team: b.team,
@@ -547,7 +662,11 @@ pub fn apply_blocking_and_tackling(
                         world_pos: b.pos.to_array(),
                     }));
                 }
-                if a.is_qb && (b_pancakes_a || (b.shove && b.cooldown <= 0.0) || closing > 2.6) {
+                if a.is_qb
+                    && (b_pancakes_a
+                        || (b.shove && b.cooldown <= 0.0 && dist < 1.05)
+                        || (closing > 3.8 && dist < 0.92))
+                {
                     off_writer.write(OfficiatingEventMessage(PlayEvent::PlayerHardContact {
                         hitter_team: b.team,
                         victim_team: a.team,
