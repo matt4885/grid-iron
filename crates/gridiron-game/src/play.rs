@@ -1258,6 +1258,7 @@ fn finish_huddle_break_now(
     players: &mut Query<(
         Entity,
         &mut FootballPlayer,
+        &mut PlayerControlIntent,
         &mut Transform,
         &mut LinearVelocity,
         &mut HuddleBreakTarget,
@@ -1267,7 +1268,7 @@ fn finish_huddle_break_now(
         GameLayer::Player,
         [GameLayer::World, GameLayer::Player, GameLayer::Ragdoll],
     );
-    for (entity, mut fp, mut tf, mut vel, bt) in players.iter_mut() {
+    for (entity, mut fp, mut intent, mut tf, mut vel, bt) in players.iter_mut() {
         if !bt.user_controlled || force_snap_user {
             tf.translation.x = bt.dest.x;
             tf.translation.z = bt.dest.z;
@@ -1276,6 +1277,8 @@ fn finish_huddle_break_now(
         }
         fp.start_world_pos = Vec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
         vel.0 = Vec3::ZERO;
+        intent.move_dir = Vec3::ZERO;
+        intent.sprint = false;
         commands
             .entity(entity)
             .remove::<HuddleBreakTarget>()
@@ -1295,6 +1298,7 @@ fn handle_skip_huddle_break(
     mut players: Query<(
         Entity,
         &mut FootballPlayer,
+        &mut PlayerControlIntent,
         &mut Transform,
         &mut LinearVelocity,
         &mut HuddleBreakTarget,
@@ -1323,6 +1327,7 @@ fn tick_huddle_break_completion(
     mut players: Query<(
         Entity,
         &mut FootballPlayer,
+        &mut PlayerControlIntent,
         &mut Transform,
         &mut LinearVelocity,
         &mut HuddleBreakTarget,
@@ -1342,7 +1347,7 @@ fn tick_huddle_break_completion(
     let mut all_ai_arrived = true;
     let mut user_waiting = false;
 
-    for (entity, mut fp, mut tf, mut vel, mut bt) in &mut players {
+    for (entity, mut fp, _, mut tf, mut vel, mut bt) in &mut players {
         any_targets = true;
         // Keep manual-walk ownership synced if the user switches players with Tab/Q or toggles AI!
         bt.user_controlled =

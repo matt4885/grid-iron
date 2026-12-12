@@ -427,7 +427,23 @@ mod tests {
             "Human-controlled player must NOT be moved automatically after breaking the huddle"
         );
 
-        // Skip-to-set settles everyone cleanly onto their marks
+        // Hold W to walk forward out of the huddle, then settle while W is STILL held ->
+        // intent & velocity must clear cleanly so the offensive player does NOT keep walking!
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyW);
+        app.update();
+        let intent_walking = app
+            .world()
+            .get::<crate::player::PlayerControlIntent>(ctrl_e_huddle)
+            .unwrap()
+            .move_dir;
+        assert!(
+            intent_walking.length() > 0.5,
+            "Holding W during huddle break must produce non-zero movement intent"
+        );
+
+        // Skip-to-set while W is still pressed settles everyone cleanly onto their marks
         app.world_mut()
             .write_message(crate::play::SkipHuddleBreakMessage);
         app.update();
@@ -437,6 +453,159 @@ mod tests {
                 .active,
             "SkipHuddleBreakMessage must finish the huddle break immediately"
         );
+        // Release W and run FixedUpdate + Update ticks: QB must remain stationary (no runaway walk!)
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release(KeyCode::KeyW);
+        for _ in 0..4 {
+            app.world_mut().run_schedule(FixedUpdate);
+            app.update();
+        }
+        let intent_after_skip = app
+            .world()
+            .get::<crate::player::PlayerControlIntent>(ctrl_e_huddle)
+            .unwrap()
+            .move_dir;
+        let vel_after_skip = app
+            .world()
+            .get::<LinearVelocity>(ctrl_e_huddle)
+            .unwrap()
+            .0;
+        assert!(
+            intent_after_skip.length() < 0.01 && Vec2::new(vel_after_skip.x, vel_after_skip.z).length() < 0.05,
+            "Offensive player must stop cleanly after SkipHuddleBreak while W was held: intent={intent_after_skip:?} vel={vel_after_skip:?}"
+        );
+
+        // Now test natural arrival: re-enter PlayCall -> break huddle -> walk into arrival radius
+        // while holding W with AI already settled -> character must plant and NOT keep walking!
+        app.world_mut()
+            .resource_mut::<NextState<PlayPhase>>()
+            .set(PlayPhase::PlayCall);
+        app.update();
+        app.update();
+        app.world_mut()
+            .resource_mut::<crate::play::HuddleBreakState>()
+            .pending_break_from_huddle = true;
+        app.world_mut()
+            .resource_mut::<NextState<PlayPhase>>()
+            .set(PlayPhase::PreSnap);
+        app.update();
+        app.update();
+
+        let ctrl_e_arrive = app
+            .world()
+            .resource::<crate::player::ControlState>()
+            .controlled
+            .expect("QB must be controlled on second huddle break");
+        // Mark all AI players arrived and place user inside the 0.85m arrival ring while holding W
+        let user_dest = app
+            .world()
+            .get::<crate::player::HuddleBreakTarget>(ctrl_e_arrive)
+            .unwrap()
+            .dest;
+        {
+            let mut q = app
+                .world_mut()
+                .query::<(Entity, &mut crate::player::HuddleBreakTarget)>();
+            for (e, mut bt) in q.iter_mut(app.world_mut()) {
+                if e != ctrl_e_arrive {
+                    bt.arrived = true;
+                }
+            }
+        }
+        {
+            let mut tf = app.world_mut().get_mut::<Transform>(ctrl_e_arrive).unwrap();
+            tf.translation.x = user_dest.x;
+            tf.translation.z = user_dest.z;
+        }
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyW);
+        app.update();
+        app.world_mut().run_schedule(FixedUpdate);
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<crate::play::HuddleBreakState>()
+                .active,
+            "Huddle break must complete once user enters their mark and all AI have arrived"
+        );
+        // Even if W is STILL held on the arrival frame, then released, QB must not walk forward!
+        for _ in 0..4 {
+            app.world_mut().run_schedule(FixedUpdate);
+            app.update();
+        }
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release(KeyCode::KeyW);
+        for _ in 0..4 {
+            app.world_mut().run_schedule(FixedUpdate);
+            app.update();
+        }
+        let intent_after_arrive = app
+            .world()
+            .get::<crate::player::PlayerControlIntent>(ctrl_e_arrive)
+            .unwrap()
+            .move_dir;
+        let vel_after_arrive = app
+            .world()
+            .get::<LinearVelocity>(ctrl_e_arrive)
+            .unwrap()
+            .0;
+        assert!(
+            intent_after_arrive.length() < 0.01
+                && Vec2::new(vel_after_arrive.x, vel_after_arrive.z).length() < 0.05,
+            "Offensive player must NOT keep walking forward after arriving at their mark while holding W: intent={intent_after_arrive:?} vel={vel_after_arrive:?}"
+        );
+
+        // Verify switching defenders mid-walk in PreSnap clears the previous defender's intent
+        app.world_mut().resource_mut::<crate::field::MatchState>().rules =
+            GameRulesState::scrimmage_at(TeamSide::Away, 35.0);
+        app.world_mut().write_message(crate::play::ResetFormationMessage);
+        app.update();
+        app.update();
+        let def_a = app
+            .world()
+            .resource::<crate::player::ControlState>()
+            .controlled
+            .expect("User must control a defender when Away has possession");
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyW);
+        app.update();
+        assert!(
+            app.world()
+                .get::<crate::player::PlayerControlIntent>(def_a)
+                .unwrap()
+                .move_dir
+                .length()
+                > 0.5,
+            "Controlled defender must respond to W during PreSnap shift"
+        );
+        // Switch to another defender while W is still pressed
+        let def_b = app
+            .world_mut()
+            .query::<(Entity, &crate::player::FootballPlayer)>()
+            .iter(app.world())
+            .find(|(e, p)| *e != def_a && p.team == TeamSide::Home)
+            .map(|(e, _)| e)
+            .expect("Another Home defender must exist");
+        app.world_mut()
+            .resource_mut::<crate::player::ControlState>()
+            .controlled = Some(def_b);
+        app.update();
+        assert!(
+            app.world()
+                .get::<crate::player::PlayerControlIntent>(def_a)
+                .unwrap()
+                .move_dir
+                .length()
+                < 0.01,
+            "Previously controlled defender must immediately stop walking after switching players in PreSnap"
+        );
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release(KeyCode::KeyW);
 
         // 8. Exercise PostGame broadcast screen
         app.world_mut()

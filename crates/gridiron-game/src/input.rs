@@ -14,7 +14,9 @@ use crate::play::{
     CpuCoordinatorState, HuddleBreakState, PreferredControlSlot, ResetFormationMessage,
     SkipHuddleBreakMessage, SnapBallMessage,
 };
-use crate::player::{ControlState, FootballPlayer, PlayPhase, PlayerControlIntent};
+use crate::player::{
+    ControlState, FootballPlayer, HuddleBreakTarget, PlayPhase, PlayerControlIntent,
+};
 
 pub struct InputPlugin;
 
@@ -477,25 +479,30 @@ fn handle_player_movement_and_actions(
         &mut PlayerControlIntent,
         &Transform,
         &LinearVelocity,
+        Option<&HuddleBreakTarget>,
     )>,
 ) {
     let cur_phase = *phase.get();
-    if control.ai_takes_over_controlled {
-        throw_charge.charging = false;
-        throw_charge.charge = 0.0;
-        return;
-    }
-
-    let Some(ctrl_e) = control.controlled else {
-        return;
-    };
 
     // During PreSnap:
-    // - While breaking the huddle, the user walks/jogs their controlled player to their mark with WASD!
-    // - Once set, a user-controlled DEFENDER can still creep/shift pre-snap (can risk jumping Offsides!).
+    // - Always clear stale movement intents across all players first so getting set from a huddle
+    //   break while holding W, switching players (Tab/Q), or toggling AI/Coach Cam never leaves a
+    //   character walking forward uncontrollably.
+    // - While breaking the huddle (until arrived), the user walks/jogs their player to their mark.
+    // - Once set, a user-controlled DEFENDER can still creep/shift pre-snap (can risk Offsides!).
     if cur_phase == PlayPhase::PreSnap {
         throw_charge.charging = false;
         throw_charge.charge = 0.0;
+        for (_, _, mut intent, _, _, _) in &mut players {
+            intent.move_dir = Vec3::ZERO;
+            intent.sprint = false;
+        }
+        if control.ai_takes_over_controlled {
+            return;
+        }
+        let Some(ctrl_e) = control.controlled else {
+            return;
+        };
         let can_walk_now = huddle_break.active
             || matches!(
                 match_state.rules.snap_kind,
@@ -506,9 +513,11 @@ fn handle_player_movement_and_actions(
                     | SnapKind::ExtraPointKick
             );
         if can_walk_now {
-            if let Ok((_, player, mut intent, _, _)) = players.get_mut(ctrl_e) {
+            if let Ok((_, player, mut intent, _, _, break_target)) = players.get_mut(ctrl_e) {
                 let is_defender = player.team != match_state.rules.possession;
-                if huddle_break.active || is_defender {
+                let walking_from_huddle =
+                    huddle_break.active && break_target.is_none_or(|bt| !bt.arrived);
+                if walking_from_huddle || (!huddle_break.active && is_defender) {
                     let fwd = rig.horizontal_forward();
                     let right = rig.horizontal_right();
                     let mut mv = Vec3::ZERO;
@@ -534,6 +543,16 @@ fn handle_player_movement_and_actions(
         return;
     }
 
+    if control.ai_takes_over_controlled {
+        throw_charge.charging = false;
+        throw_charge.charge = 0.0;
+        return;
+    }
+
+    let Some(ctrl_e) = control.controlled else {
+        return;
+    };
+
     if cur_phase != PlayPhase::LivePlay {
         throw_charge.charging = false;
         throw_charge.charge = 0.0;
@@ -542,10 +561,10 @@ fn handle_player_movement_and_actions(
 
     let teammates: Vec<(Entity, TeamSide, Vec3)> = players
         .iter()
-        .map(|(e, p, _, tf, _)| (e, p.team, tf.translation))
+        .map(|(e, p, _, tf, _, _)| (e, p.team, tf.translation))
         .collect();
 
-    let Ok((_, player, mut intent, tf, vel)) = players.get_mut(ctrl_e) else {
+    let Ok((_, player, mut intent, tf, vel, _)) = players.get_mut(ctrl_e) else {
         return;
     };
 

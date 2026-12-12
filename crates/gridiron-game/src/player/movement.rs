@@ -111,6 +111,10 @@ pub fn apply_player_locomotion(
                             }
                             if dist <= 0.85 {
                                 bt.arrived = true;
+                                intent.move_dir = Vec3::ZERO;
+                                intent.sprint = false;
+                                forces.linear_velocity_mut().x = 0.0;
+                                forces.linear_velocity_mut().z = 0.0;
                             }
                         } else if bt.elapsed < bt.start_delay {
                             forces.linear_velocity_mut().x *= 0.5;
@@ -150,7 +154,7 @@ pub fn apply_player_locomotion(
                         forces.linear_velocity_mut().x *= 0.5;
                         forces.linear_velocity_mut().z *= 0.5;
                     }
-                } else {
+                } else if player.team != possession {
                     let move_in = Vec3::new(intent.move_dir.x, 0.0, intent.move_dir.z);
                     let move_mag = move_in.length().min(1.0);
                     if move_mag > 0.01 {
@@ -164,6 +168,9 @@ pub fn apply_player_locomotion(
                         forces.linear_velocity_mut().x *= 0.55;
                         forces.linear_velocity_mut().z *= 0.55;
                     }
+                } else {
+                    forces.linear_velocity_mut().x *= 0.55;
+                    forces.linear_velocity_mut().z *= 0.55;
                 }
             }
             intent.action_shove_or_tackle = false;
