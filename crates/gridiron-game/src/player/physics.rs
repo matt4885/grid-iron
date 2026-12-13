@@ -3,12 +3,16 @@ use bevy::prelude::*;
 use gridiron_core::*;
 use rand::Rng;
 
+use crate::audio::AudioEngine;
 use crate::ball::{BallState, Football, PlayDeadMessage};
 use crate::field::MatchState;
 use crate::officiating::{OfficiatingEventMessage, OfficiatingState};
 use crate::play::{LivePlayStatTracker, PlayClock, StatPlayerRef};
 use crate::player::ragdoll::{ActivateRagdollMessage, ActiveRagdoll, RagdollPart};
-use crate::player::{DiveKind, FootballPlayer, PlayPhase, PlayerControlIntent, TurnoverGainKind};
+use crate::player::{
+    DiveKind, DlRushStyle, FootballPlayer, PlayPhase, PlayerControlIntent, SkillMoveKind,
+    TrenchActionKind, TurnoverGainKind,
+};
 
 /// Physics-driven OL/DL blocking engagements (with pancake ragdolls!), two-stage wrap-and-tumble
 /// articulated ragdoll tackling, and NFL Rule 7 Down-by-Contact detection in `FixedUpdate`.
@@ -19,6 +23,7 @@ pub fn apply_blocking_and_tackling(
     play_clock: Res<PlayClock>,
     officiating: Res<OfficiatingState>,
     mut stat_tracker: ResMut<LivePlayStatTracker>,
+    mut audio: Option<ResMut<AudioEngine>>,
     mut ball_state: ResMut<BallState>,
     mut play_dead_writer: MessageWriter<PlayDeadMessage>,
     mut ragdoll_writer: MessageWriter<ActivateRagdollMessage>,
@@ -40,6 +45,12 @@ pub fn apply_blocking_and_tackling(
         for (_, mut p, _, _, _, _) in &mut players {
             p.is_engaged_blocking = false;
             p.engaged_face_dir = Vec3::ZERO;
+            p.trench_action = TrenchActionKind::None;
+            p.trench_action_timer = 0.0;
+            p.trench_engage_time = 0.0;
+            p.trench_leverage = 0.0;
+            p.trench_impact_timer = 0.0;
+            p.trench_partner = None;
             p.is_wrapping_carrier = false;
             p.wrapped_by.clear();
             p.wrap_timer = 0.0;
@@ -75,15 +86,24 @@ pub fn apply_blocking_and_tackling(
         shove: bool,
         cooldown: f32,
         is_lineman: bool,
+        is_edge_rusher: bool,
         is_qb: bool,
         has_thrown_or_handed_off: bool,
+        handoff_grace_timer: f32,
         is_eligible_receiver: bool,
         is_blocking_role: bool,
         is_pass_blocker: bool,
         is_pass_rusher: bool,
         run_block_push: Option<Vec3>,
+        run_block_lateral: f32,
+        trench_action_timer: f32,
+        trench_engage_time: f32,
+        dl_rush_style: DlRushStyle,
         shed_timer: f32,
         rush_move_timer: f32,
+        active_skill: Option<SkillMoveKind>,
+        evasion_window: f32,
+        qb_slide_active: bool,
     }
 
     let snaps: Vec<Snap> = players
@@ -117,8 +137,13 @@ pub fn apply_blocking_and_tackling(
                 shove: intent.action_shove_or_tackle,
                 cooldown: p.action_cooldown,
                 is_lineman: p.position.is_offensive_line() || p.position.is_defensive_line(),
+                is_edge_rusher: matches!(
+                    p.position,
+                    gridiron_core::Position::De | gridiron_core::Position::Olb
+                ),
                 is_qb: p.position == gridiron_core::Position::Qb,
                 has_thrown_or_handed_off: p.has_thrown_or_handed_off,
+                handoff_grace_timer: p.handoff_grace_timer,
                 is_eligible_receiver: p.position.is_eligible_receiver(),
                 is_blocking_role: matches!(
                     p.assignment,
@@ -136,8 +161,18 @@ pub fn apply_blocking_and_tackling(
                     }
                     _ => None,
                 },
+                run_block_lateral: match p.assignment {
+                    PlayAssignment::RunBlock { push_dir } => push_dir.0.abs(),
+                    _ => 0.0,
+                },
+                trench_action_timer: p.trench_action_timer,
+                trench_engage_time: p.trench_engage_time,
+                dl_rush_style: p.dl_rush_style,
                 shed_timer: p.shed_timer,
                 rush_move_timer: p.rush_move_timer,
+                active_skill: p.active_skill_move,
+                evasion_window: p.evasion_window,
+                qb_slide_active: p.qb_slide_active,
             }
         })
         .collect();
@@ -211,27 +246,44 @@ pub fn apply_blocking_and_tackling(
         }
 
         if carrier_down_ready {
-            // Credit the primary tackler (wrapper or nearest opponent to the downed ball carrier)
+            // Credit the primary tackler (and any gang-tackle assistants for solo vs assisted tackles!)
             let carrier_team = players.get(ce).ok().map(|(_, cp, _, _, _, _)| cp.team);
             if let Some(ct) = carrier_team {
-                let tackler_e = players
+                let wrappers: Vec<Entity> = players
                     .get(ce)
                     .ok()
-                    .and_then(|(_, cp, _, _, _, _)| cp.wrapped_by.first().copied())
-                    .or_else(|| {
-                        snaps
-                            .iter()
-                            .filter(|s| s.team != ct)
-                            .min_by(|a, b| {
-                                a.pos
-                                    .distance_squared(carrier_pos)
-                                    .total_cmp(&b.pos.distance_squared(carrier_pos))
-                            })
-                            .map(|s| s.entity)
-                    });
-                if let Some(te) = tackler_e {
+                    .map(|(_, cp, _, _, _, _)| cp.wrapped_by.clone())
+                    .unwrap_or_default();
+                let mut distinct_tacklers: Vec<Entity> = Vec::new();
+                for we in wrappers {
+                    if !distinct_tacklers.contains(&we) {
+                        distinct_tacklers.push(we);
+                    }
+                }
+                if distinct_tacklers.is_empty() {
+                    if let Some(nearest_e) = snaps
+                        .iter()
+                        .filter(|s| s.team != ct)
+                        .min_by(|a, b| {
+                            a.pos
+                                .distance_squared(carrier_pos)
+                                .total_cmp(&b.pos.distance_squared(carrier_pos))
+                        })
+                        .map(|s| s.entity)
+                    {
+                        distinct_tacklers.push(nearest_e);
+                    }
+                }
+                stat_tracker.tackler = None;
+                stat_tracker.assist_tacklers.clear();
+                for (i, te) in distinct_tacklers.into_iter().enumerate() {
                     if let Ok((_, tp, _, _, _, _)) = players.get(te) {
-                        stat_tracker.tackler = Some(StatPlayerRef::from_player(tp));
+                        let pref = StatPlayerRef::from_player(tp);
+                        if i == 0 {
+                            stat_tracker.tackler = Some(pref);
+                        } else {
+                            stat_tracker.assist_tacklers.push(pref);
+                        }
                     }
                 }
             }
@@ -243,6 +295,17 @@ pub fn apply_blocking_and_tackling(
                     if cp.turnover_gain_kind == TurnoverGainKind::FumbleRecovery {
                         PlayOutcome::FumbleRecoveredAt {
                             recovering_team: cp.team,
+                            offense_yard: spot_yard,
+                        }
+                    } else if cp.position == gridiron_core::Position::Qb
+                        && !cp.has_thrown_or_handed_off
+                        && matches!(
+                            match_state.rules.snap_kind,
+                            SnapKind::Scrimmage | SnapKind::TwoPointConversion
+                        )
+                        && spot_yard <= match_state.rules.line_of_scrimmage_yd + 0.05
+                    {
+                        PlayOutcome::SackedAt {
                             offense_yard: spot_yard,
                         }
                     } else {
@@ -307,7 +370,11 @@ pub fn apply_blocking_and_tackling(
 
     let mut force_accum: Vec<(Entity, Vec3)> = Vec::new();
     let mut impulse_accum: Vec<(Entity, Vec3)> = Vec::new();
-    let mut engaged_entities: Vec<(Entity, Vec3)> = Vec::new();
+    let mut engaged_entities: Vec<(Entity, Vec3, Entity)> = Vec::new();
+    let mut trench_action_updates: Vec<(Entity, TrenchActionKind, f32, bool)> = Vec::new();
+    let mut trench_leverage_updates: Vec<(Entity, f32)> = Vec::new();
+    let mut trench_impact_updates: Vec<(Entity, f32)> = Vec::new();
+    let mut trench_pad_pop_intensity: f32 = 0.0;
     let mut stagger_updates: Vec<(Entity, f32)> = Vec::new();
     let mut cooldown_updates: Vec<(Entity, f32)> = Vec::new();
     let mut shed_updates: Vec<(Entity, f32)> = Vec::new();
@@ -315,15 +382,65 @@ pub fn apply_blocking_and_tackling(
     let mut new_wrappers: Vec<(Entity, Entity)> = Vec::new();
     let mut ragdoll_triggers: Vec<ActivateRagdollMessage> = Vec::new();
     let mut cause_fumble_team: Option<TeamSide> = None;
+    let mut cause_fumble_by: Option<Entity> = None;
+
+    let non_qb_carrier_pos = carrier_entity.and_then(|ce| {
+        snaps
+            .iter()
+            .find(|s| s.entity == ce && !s.is_qb)
+            .map(|s| s.pos)
+    });
 
     for (i, a) in snaps.iter().enumerate() {
         if (a.knocked_down || a.ragdoll_active) && !a.sliding_dive_tackler {
             continue;
         }
         for b in snaps.iter().skip(i + 1) {
-            if ((b.knocked_down || b.ragdoll_active) && !b.sliding_dive_tackler)
-                || a.team == b.team
-            {
+            if (b.knocked_down || b.ragdoll_active) && !b.sliding_dive_tackler {
+                continue;
+            }
+
+            // Same-team handoff mesh slip: never let a live ball carrier snag on their own QB's
+            // capsule during/right after a handoff! Smoothly yield the QB sideways out of the lane.
+            if a.team == b.team {
+                let involves_handoff_qb = (carrier_entity == Some(a.entity)
+                    && b.is_qb
+                    && (b.has_thrown_or_handed_off || b.handoff_grace_timer > 0.0 || a.handoff_grace_timer > 0.0))
+                    || (carrier_entity == Some(b.entity)
+                        && a.is_qb
+                        && (a.has_thrown_or_handed_off || a.handoff_grace_timer > 0.0 || b.handoff_grace_timer > 0.0));
+                if involves_handoff_qb {
+                    let (carrier, qb) = if carrier_entity == Some(a.entity) {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    };
+                    let delta = qb.pos - carrier.pos;
+                    let horiz = Vec3::new(delta.x, 0.0, delta.z);
+                    let dist = horiz.length();
+                    if dist < 1.32 && dist > 1e-4 {
+                        let c_horiz_vel = Vec3::new(carrier.vel.x, 0.0, carrier.vel.z);
+                        let carry_dir = if c_horiz_vel.length_squared() > 0.25 {
+                            c_horiz_vel.normalize()
+                        } else {
+                            carrier.forward.normalize_or_zero()
+                        };
+                        let right = Vec3::new(-carry_dir.z, 0.0, carry_dir.x);
+                        let side_sign = if horiz.dot(right) >= 0.0 { 1.0 } else { -1.0 };
+                        let qb_yield_dir = (right * side_sign * 1.25 - carry_dir * 0.35)
+                            .normalize_or_zero();
+                        let proximity = ((1.32 - dist) / 1.32).clamp(0.25, 1.0);
+                        force_accum.push((qb.entity, qb_yield_dir * (1450.0 * proximity)));
+                        if dist < 0.98 {
+                            // Gentle tangential slip so capsule friction never pins the carrier
+                            force_accum.push((
+                                carrier.entity,
+                                (-right * side_sign * 0.75 + carry_dir * 0.65).normalize_or_zero()
+                                    * (520.0 * proximity),
+                            ));
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -355,14 +472,32 @@ pub fn apply_blocking_and_tackling(
                 if carrier.knocked_down || carrier.ragdoll_active || tackler.staggered {
                     continue;
                 }
+                if carrier.qb_slide_active {
+                    continue;
+                }
                 let is_diving_tackle =
                     tackler.diving == Some(DiveKind::Tackle) || tackler.sliding_dive_tackler;
-                let reach = if is_diving_tackle {
+                let is_hit_stick = tackler.active_skill == Some(SkillMoveKind::HitStick);
+                let is_strip = tackler.active_skill == Some(SkillMoveKind::StripAttempt);
+                let carrier_evading = carrier.evasion_window > 0.0;
+                let carrier_power = matches!(
+                    carrier.active_skill,
+                    Some(SkillMoveKind::StiffArm | SkillMoveKind::Truck)
+                );
+
+                let base_reach = if is_diving_tackle {
                     1.42
-                } else if tackler.shove {
+                } else if is_hit_stick {
+                    1.46
+                } else if tackler.shove || is_strip {
                     1.38
                 } else {
                     1.08
+                };
+                let reach = if carrier_evading {
+                    base_reach * 0.70
+                } else {
+                    base_reach
                 };
 
                 if dist <= reach {
@@ -370,31 +505,67 @@ pub fn apply_blocking_and_tackling(
                     let closing_speed = rel_vel.dot(dir_t_to_c).max(0.0);
                     let facing_align = tackler.forward.dot(dir_t_to_c).clamp(-0.4, 1.0);
 
+                    if carrier_evading && !is_diving_tackle && dist > 0.68 {
+                        impulse_accum.push((tackler.entity, dir_t_to_c * 145.0));
+                        stagger_updates.push((tackler.entity, 0.65));
+                        cooldown_updates.push((tackler.entity, 0.72));
+                        continue;
+                    }
+
                     let hit_momentum = tackler.attrs.mass_kg * (closing_speed + 2.2);
+                    let tackle_mult = if is_hit_stick {
+                        1.48
+                    } else if is_diving_tackle {
+                        1.42
+                    } else if is_strip {
+                        0.82
+                    } else if tackler.shove {
+                        1.32
+                    } else {
+                        1.0
+                    };
+                    let evasion_penalty = if carrier_evading { 0.56 } else { 1.0 };
                     let tackle_score = hit_momentum
                         * (0.68 + tackler.attrs.tackle_power / 120.0)
                         * (0.65 + 0.45 * facing_align.max(0.0))
-                        * if is_diving_tackle {
-                            1.42
-                        } else if tackler.shove {
-                            1.32
-                        } else {
-                            1.0
-                        };
+                        * tackle_mult
+                        * evasion_penalty;
 
+                    let power_bonus = if carrier_power {
+                        1.34 + (carrier.attrs.strength - 70.0).max(0.0) * 0.008
+                    } else {
+                        1.0
+                    };
                     let resist_score = carrier.attrs.mass_kg
                         * (3.7 + carrier.attrs.strength / 52.0 + carrier.attrs.agility / 85.0)
-                        * if carrier.staggered { 0.62 } else { 1.0 };
+                        * if carrier.staggered { 0.62 } else { 1.0 }
+                        * power_bonus;
 
-                    // Diving leg-sweep OR high-speed hit-stick -> Immediate articulated ragdoll impact!
-                    if (is_diving_tackle || (closing_speed > 5.4 && tackle_score >= resist_score * 1.08))
+                    if is_strip && dist < 1.25 {
+                        let mut rng = rand::rng();
+                        let strip_prob = (0.14 - (carrier.attrs.strength - 75.0).max(0.0) * 0.002)
+                            .clamp(0.07, 0.17);
+                        if rng.random::<f32>() < strip_prob {
+                            cause_fumble_team = Some(carrier.team);
+                            cause_fumble_by = Some(tackler.entity);
+                        }
+                    }
+
+                    if (is_diving_tackle
+                        || (is_hit_stick && closing_speed > 3.2 && tackle_score >= resist_score * 0.96)
+                        || (closing_speed > 5.4 && tackle_score >= resist_score * 1.08))
                         && !ragdoll_triggers.iter().any(|m| m.player == carrier.entity)
                     {
-                        // Diving tackle sweeps the legs (0.50 m); high hit-stick blasts chest (1.28 m)!
                         let hit_y = if is_diving_tackle { 0.50 } else { 1.28 };
                         let hit_dir = (dir_t_to_c + Vec3::Y * 0.10).normalize();
-                        let hit_mag = (hit_momentum * 0.85).clamp(360.0, 960.0);
+                        let hit_mag = (hit_momentum * if is_hit_stick { 1.05 } else { 0.85 })
+                            .clamp(360.0, 1080.0);
 
+                        if is_hit_stick {
+                            if let Some(ref mut aud) = audio {
+                                aud.play_heavy_hit(1.35);
+                            }
+                        }
                         ragdoll_triggers.push(ActivateRagdollMessage {
                             player: carrier.entity,
                             initial_vel: carrier.vel,
@@ -402,8 +573,6 @@ pub fn apply_blocking_and_tackling(
                             touched_by_opponent: true,
                         });
 
-                        // Tackler ALSO collapses into ragdoll pileup on diving tackles & big hits
-                        // (skip if the tackler is already in their diving ragdoll slide!)
                         if !tackler.ragdoll_active {
                             ragdoll_triggers.push(ActivateRagdollMessage {
                                 player: tackler.entity,
@@ -413,27 +582,43 @@ pub fn apply_blocking_and_tackling(
                             });
                         }
 
-                        // Rare big high hit-stick can jar a live fumble (~2-4% on violent full-sprint hits!)
-                        if !is_diving_tackle && closing_speed > 8.8 && hit_momentum > 1050.0 {
+                        if !is_diving_tackle
+                            && ((is_hit_stick && closing_speed > 4.4)
+                                || (closing_speed > 8.8 && hit_momentum > 1050.0))
+                        {
                             let mut rng = rand::rng();
-                            let fumble_prob = if carrier.is_qb {
+                            let base_p = if is_hit_stick {
+                                if carrier.is_qb { 0.14 } else { 0.11 }
+                            } else if carrier.is_qb {
                                 0.045
                             } else {
-                                (0.035 - (carrier.attrs.strength - 75.0).max(0.0) * 0.0007)
-                                    .clamp(0.018, 0.038)
+                                0.035
                             };
+                            let fumble_prob = (base_p
+                                - (carrier.attrs.strength - 75.0).max(0.0) * 0.0012)
+                                .clamp(0.018, 0.15);
                             if rng.random::<f32>() < fumble_prob {
                                 cause_fumble_team = Some(carrier.team);
+                                cause_fumble_by = Some(tackler.entity);
                             }
                         }
-                    } else if tackle_score >= resist_score * 0.65 || dist < 0.78 {
+                    } else if tackle_score >= resist_score * 0.65 || (dist < 0.78 && !carrier_power) {
                         new_wrappers.push((carrier.entity, tackler.entity));
                     } else {
-                        impulse_accum.push((carrier.entity, dir_t_to_c * 130.0));
-                        impulse_accum.push((tackler.entity, -dir_t_to_c * 210.0));
-                        stagger_updates.push((carrier.entity, 0.20));
-                        stagger_updates.push((tackler.entity, 0.55));
-                        cooldown_updates.push((tackler.entity, 0.70));
+                        if carrier_power && resist_score >= tackle_score * 1.18 && !tackler.ragdoll_active {
+                            ragdoll_triggers.push(ActivateRagdollMessage {
+                                player: tackler.entity,
+                                initial_vel: tackler.vel * 0.3 - dir_t_to_c * 3.2,
+                                impact: Some((-dir_t_to_c * 380.0, 1.15)),
+                                touched_by_opponent: false,
+                            });
+                        } else {
+                            impulse_accum.push((carrier.entity, dir_t_to_c * 145.0));
+                            impulse_accum.push((tackler.entity, -dir_t_to_c * 240.0));
+                            stagger_updates.push((tackler.entity, 0.62));
+                        }
+                        stagger_updates.push((carrier.entity, if carrier_power { 0.08 } else { 0.20 }));
+                        cooldown_updates.push((tackler.entity, 0.78));
                     }
                 }
                 continue;
@@ -546,58 +731,246 @@ pub fn apply_blocking_and_tackling(
                     continue;
                 }
 
-                engaged_entities.push((a.entity, dir_ab));
-                engaged_entities.push((b.entity, -dir_ab));
+                // Compute authentic angled facing directions (NEVER sterile nose-to-nose mirroring!):
+                // - Run reach-blockers angle their hips toward their wash direction to turn the DL's shoulders.
+                // - Pass blockers stay squared slightly toward the rusher's outside shoulder.
+                let a_face = if let Some(wash) = a.run_block_push {
+                    if a.run_block_lateral > 0.50 {
+                        (dir_ab * 0.62 + wash * 0.38).normalize_or_zero()
+                    } else {
+                        dir_ab
+                    }
+                } else {
+                    dir_ab
+                };
+                let b_face = if let Some(wash) = b.run_block_push {
+                    if b.run_block_lateral > 0.50 {
+                        (-dir_ab * 0.62 + wash * 0.38).normalize_or_zero()
+                    } else {
+                        -dir_ab
+                    }
+                } else {
+                    -dir_ab
+                };
+                engaged_entities.push((a.entity, a_face, b.entity));
+                engaged_entities.push((b.entity, b_face, a.entity));
 
                 let a_is_offense = a.team == possession;
                 let a_power = if a_is_offense {
-                    a.attrs.block_power * 0.6 + a.attrs.strength * 0.4
+                    a.attrs.block_power * 0.62 + a.attrs.strength * 0.38
                 } else {
                     a.attrs.strength * 0.55 + a.attrs.tackle_power * 0.45
                 };
                 let b_power = if !a_is_offense {
-                    b.attrs.block_power * 0.6 + b.attrs.strength * 0.4
+                    b.attrs.block_power * 0.62 + b.attrs.strength * 0.38
                 } else {
                     b.attrs.strength * 0.55 + b.attrs.tackle_power * 0.45
                 };
 
-                let a_align = a.forward.dot(dir_ab).clamp(0.20, 1.0);
-                let b_align = b.forward.dot(-dir_ab).clamp(0.20, 1.0);
+                let a_align = a.forward.dot(dir_ab).clamp(0.25, 1.0);
+                let b_align = b.forward.dot(-dir_ab).clamp(0.25, 1.0);
 
-                // Off-the-ball drive-block burst on Run plays so O-linemen genuinely wash DL out of holes!
-                let run_drive_window = play_clock.live_elapsed < 2.1;
-                let a_run_bonus = if a.run_block_push.is_some() && run_drive_window { 1.44 } else { 1.0 };
-                let b_run_bonus = if b.run_block_push.is_some() && run_drive_window { 1.44 } else { 1.0 };
+                // Off-the-ball drive-block burst on Run plays + Double-Team Combo-Block amplification!
+                let run_drive_window = play_clock.live_elapsed < 2.6;
+                let a_double_team = a_is_offense
+                    && snaps.iter().any(|tm| {
+                        tm.team == a.team
+                            && tm.entity != a.entity
+                            && !tm.knocked_down
+                            && tm.is_blocking_role
+                            && tm.pos.distance(b.pos) < 1.38
+                    });
+                let b_double_team = !a_is_offense
+                    && snaps.iter().any(|tm| {
+                        tm.team == b.team
+                            && tm.entity != b.entity
+                            && !tm.knocked_down
+                            && tm.is_blocking_role
+                            && tm.pos.distance(a.pos) < 1.38
+                    });
+
+                let a_run_bonus = if a.run_block_push.is_some() && run_drive_window {
+                    if a_double_team { 1.62 } else { 1.42 }
+                } else if a_double_team {
+                    1.28
+                } else {
+                    1.0
+                };
+                let b_run_bonus = if b.run_block_push.is_some() && run_drive_window {
+                    if b_double_team { 1.62 } else { 1.42 }
+                } else if b_double_team {
+                    1.28
+                } else {
+                    1.0
+                };
+
+                let a_is_bulling = !a_is_offense
+                    && (a.active_skill == Some(SkillMoveKind::PassRushBull)
+                        || a.dl_rush_style == DlRushStyle::PowerBull);
+                let b_is_bulling = a_is_offense
+                    && (b.active_skill == Some(SkillMoveKind::PassRushBull)
+                        || b.dl_rush_style == DlRushStyle::PowerBull);
 
                 let a_leverage = a_power
                     * (a.attrs.mass_kg / 115.0)
-                    * (0.7 + 0.35 * a_align)
+                    * (0.72 + 0.34 * a_align)
                     * a_run_bonus
-                    * if a.low_pad { 1.15 } else { 1.0 }
-                    * if a.shove && a.cooldown <= 0.0 { 1.50 } else { 1.0 };
+                    * if a_is_bulling { 1.18 } else { 1.0 }
+                    * if a.low_pad { 1.14 } else { 1.0 }
+                    * if a.shove && a.cooldown <= 0.0 { 1.42 } else { 1.0 };
                 let b_leverage = b_power
                     * (b.attrs.mass_kg / 115.0)
-                    * (0.7 + 0.35 * b_align)
+                    * (0.72 + 0.34 * b_align)
                     * b_run_bonus
-                    * if b.low_pad { 1.15 } else { 1.0 }
-                    * if b.shove && b.cooldown <= 0.0 { 1.50 } else { 1.0 };
+                    * if b_is_bulling { 1.18 } else { 1.0 }
+                    * if b.low_pad { 1.14 } else { 1.0 }
+                    * if b.shove && b.cooldown <= 0.0 { 1.42 } else { 1.0 };
+
+                let adv_a = ((a_leverage - b_leverage) / (a_leverage + b_leverage).max(1.0))
+                    .clamp(-1.0, 1.0);
+                trench_leverage_updates.push((a.entity, adv_a));
+                trench_leverage_updates.push((b.entity, -adv_a));
 
                 // Directional Run-Block Wash: push defender sideways/downfield out of the rushing lane!
                 let (push_dir_ab, extra_wash) = if let Some(wash) = a.run_block_push {
-                    ((dir_ab * 0.45 + wash * 0.55).normalize_or_zero(), 340.0)
+                    let wt = if a.run_block_lateral > 0.50 { 0.65 } else { 0.52 };
+                    ((dir_ab * (1.0 - wt) + wash * wt).normalize_or_zero(), 390.0)
                 } else if let Some(wash) = b.run_block_push {
-                    ((dir_ab * 0.45 - wash * 0.55).normalize_or_zero(), -340.0)
+                    let wt = if b.run_block_lateral > 0.50 { 0.65 } else { 0.52 };
+                    ((dir_ab * (1.0 - wt) - wash * wt).normalize_or_zero(), -390.0)
+                } else if a_is_bulling && !b_is_bulling {
+                    (dir_ab, 320.0)
+                } else if b_is_bulling && !a_is_bulling {
+                    (dir_ab, -320.0)
                 } else {
                     (dir_ab, 0.0)
                 };
 
-                let net_push = (a_leverage - b_leverage) * 26.0 + extra_wash;
-                let damping = rel_v * 230.0;
+                // FIXED TRENCH PHYSICS:
+                // 1. Clean shoulder-pad standoff repulsion (`target_sep = 0.88m`) — NEVER pulls capsules together!
+                // 2. Anisotropic damping: firm along pad normal (`200.0`), LIGHT tangentially (`42.0`)
+                //    so edge rushers can corner the arc, OTs ride them upfield, and DTs slip laterally!
+                // 3. Asymmetric leverage drive: winner drives THROUGH the loser instead of stalemating!
+                let target_sep = 0.88;
+                let sep_force = if dist < target_sep {
+                    (target_sep - dist) * 1650.0
+                } else {
+                    0.0
+                };
+                let v_norm = rel_v.dot(dir_ab);
+                let v_tang = rel_v - dir_ab * v_norm;
+                let aniso_damp = dir_ab * (v_norm * 200.0) + v_tang * 42.0;
 
-                force_accum.push((b.entity, push_dir_ab * (net_push + 360.0) - damping));
-                force_accum.push((a.entity, -push_dir_ab * (net_push - 360.0) + damping));
+                let net_push = (a_leverage - b_leverage) * 32.0 + extra_wash;
+                let (push_on_b, push_on_a) = if net_push >= 0.0 {
+                    (push_dir_ab * net_push, -push_dir_ab * (net_push * 0.42))
+                } else {
+                    (push_dir_ab * (net_push * 0.42), -push_dir_ab * net_push)
+                };
 
-                // --- PASS-RUSH SHED MOVES (Swim / Rip / Spin!) so DL break free and collapse the pocket! ---
+                force_accum.push((b.entity, dir_ab * sep_force + push_on_b - aniso_damp));
+                force_accum.push((a.entity, -dir_ab * sep_force + push_on_a + aniso_damp));
+
+                // --- INITIAL CONTACT SHOCK PUNCH & DISTINCT ASYMMETRIC TRENCH ROLES ---
+                let fresh_clash = a.trench_engage_time <= 0.02 || b.trench_engage_time <= 0.02;
+                if fresh_clash && closing > 0.9 {
+                    trench_impact_updates.push((a.entity, 0.18));
+                    trench_impact_updates.push((b.entity, 0.18));
+                    trench_pad_pop_intensity =
+                        trench_pad_pop_intensity.max((0.34 + closing * 0.06).clamp(0.34, 0.68));
+                }
+
+                // Assign distinct, authentic OL vs DL animations (NEVER mirrored hand-holding!)
+                let assign_role_anim = |me: &Snap,
+                                        opp: &Snap,
+                                        me_is_off: bool,
+                                        me_adv: f32,
+                                        dir_me_to_opp: Vec3,
+                                        opp_bulling: bool,
+                                        trench_action_updates: &mut Vec<(Entity, TrenchActionKind, f32, bool)>,
+                                        impulse_accum: &mut Vec<(Entity, Vec3)>| {
+                    // Don't interrupt an active one-shot combat strike (Punch, Swim, Rip, Spin, Stagger)
+                    if me.trench_action_timer > 0.0 {
+                        return;
+                    }
+                    if me_is_off {
+                        if let Some(wash) = me.run_block_push {
+                            let kind = if me.run_block_lateral > 0.50 {
+                                TrenchActionKind::OlReachBlock
+                            } else {
+                                TrenchActionKind::OlRunDrive
+                            };
+                            if fresh_clash && play_clock.live_elapsed < 2.2 {
+                                impulse_accum.push((
+                                    opp.entity,
+                                    (dir_me_to_opp * 0.5 + wash * 0.5).normalize_or_zero()
+                                        * (1.20 * opp.attrs.mass_kg),
+                                ));
+                            }
+                            trench_action_updates.push((me.entity, kind, 0.0, false));
+                        } else if fresh_clash {
+                            // Pass-Pro VIOLENT INITIAL INSIDE PUNCH to shock the rusher's momentum!
+                            impulse_accum
+                                .push((opp.entity, dir_me_to_opp * (1.35 * opp.attrs.mass_kg)));
+                            trench_action_updates.push((
+                                me.entity,
+                                TrenchActionKind::OlPassPunch,
+                                0.38,
+                                true,
+                            ));
+                        } else if opp_bulling || me_adv < -0.16 {
+                            // Sinking hips ultra-low into the chair to anchor against power bull rush!
+                            trench_action_updates.push((
+                                me.entity,
+                                TrenchActionKind::OlAnchorRecoil,
+                                0.0,
+                                false,
+                            ));
+                        } else {
+                            // Active independent hand-reset & pocket mirroring!
+                            trench_action_updates.push((
+                                me.entity,
+                                TrenchActionKind::OlPassMirror,
+                                0.0,
+                                false,
+                            ));
+                        }
+                    } else {
+                        // Defensive lineman / rusher: Bull Rush (long-arm power) vs active Hand-Fighting!
+                        let dl_kind = if (me.dl_rush_style == DlRushStyle::PowerBull
+                            || me.active_skill == Some(SkillMoveKind::PassRushBull))
+                            && non_qb_carrier_pos.is_none()
+                        {
+                            TrenchActionKind::DlBullRush
+                        } else {
+                            TrenchActionKind::DlHandFight
+                        };
+                        trench_action_updates.push((me.entity, dl_kind, 0.0, false));
+                    }
+                };
+
+                assign_role_anim(
+                    a,
+                    b,
+                    a_is_offense,
+                    adv_a,
+                    dir_ab,
+                    b_is_bulling,
+                    &mut trench_action_updates,
+                    &mut impulse_accum,
+                );
+                assign_role_anim(
+                    b,
+                    a,
+                    !a_is_offense,
+                    -adv_a,
+                    -dir_ab,
+                    a_is_bulling,
+                    &mut trench_action_updates,
+                    &mut impulse_accum,
+                );
+
+                // --- PASS-RUSH SHED MOVES (Swim / Dip-Rip / Spin / Bull!) so DL visibly break free! ---
                 let (rusher_opt, blocker_opt, r_to_b) = if a.is_pass_rusher && b.is_pass_blocker {
                     (Some(a), Some(b), dir_ab)
                 } else if b.is_pass_rusher && a.is_pass_blocker {
@@ -606,32 +979,276 @@ pub fn apply_blocking_and_tackling(
                     (None, None, Vec3::ZERO)
                 };
                 if let (Some(rusher), Some(blocker)) = (rusher_opt, blocker_opt) {
-                    // Only fire pass-rush swim/rip/spin shed impulses while the QB still has the ball!
-                    // Once the QB throws or hands off, DL must NOT be catapulted into the passer.
+                    let manual_rush = matches!(
+                        rusher.active_skill,
+                        Some(
+                            SkillMoveKind::PassRushSwimLeft
+                                | SkillMoveKind::PassRushSwimRight
+                                | SkillMoveKind::PassRushBull
+                                | SkillMoveKind::PassRushRipLeft
+                                | SkillMoveKind::PassRushRipRight
+                                | SkillMoveKind::PassRushSpin
+                        )
+                    );
                     if qb_holds_ball
                         && !qb_has_thrown
-                        && rusher.rush_move_timer <= 0.0
-                        && play_clock.live_elapsed > 0.75
+                        && ((manual_rush && rusher.rush_move_timer <= 0.75)
+                            || (rusher.rush_move_timer <= 0.0 && play_clock.live_elapsed > 1.35))
                     {
                         let mut rng = rand::rng();
-                        let dl_skill = (rusher.attrs.strength + rusher.attrs.agility + rusher.attrs.tackle_power) / 3.0;
+                        let dl_skill = (rusher.attrs.strength
+                            + rusher.attrs.agility
+                            + rusher.attrs.tackle_power)
+                            / 3.0;
                         let ol_skill = (blocker.attrs.block_power + blocker.attrs.strength) / 2.0;
-                        let time_collapse = ((play_clock.live_elapsed - 1.8).max(0.0) * 0.14).min(0.45);
-                        let shed_prob = (0.24 + (dl_skill - ol_skill) * 0.01 + time_collapse).clamp(0.14, 0.78);
+                        let time_collapse =
+                            ((play_clock.live_elapsed - 2.35).max(0.0) * 0.14).min(0.45);
+                        let manual_bonus = if manual_rush { 0.36 } else { 0.0 };
+                        let shed_prob =
+                            (0.20 + (dl_skill - ol_skill) * 0.010 + time_collapse + manual_bonus)
+                                .clamp(0.12, 0.86);
+
+                        let side = Vec3::new(-r_to_b.z, 0.0, r_to_b.x);
+                        let to_qb = qb_world_pos
+                            .map(|qp| {
+                                Vec3::new(qp.x - rusher.pos.x, 0.0, qp.z - rusher.pos.z)
+                                    .normalize_or_zero()
+                            })
+                            .unwrap_or(r_to_b);
+                        // Pick which lateral side moves closer to the QB (or outside hoop for edge rip)
+                        let qb_side_sign = if side.dot(to_qb) >= 0.0 { 1.0 } else { -1.0 };
+
                         if rng.random::<f32>() < shed_prob {
-                            let side = Vec3::new(-r_to_b.z, 0.0, r_to_b.x);
-                            let to_qb = qb_world_pos
-                                .map(|qp| Vec3::new(qp.x - rusher.pos.x, 0.0, qp.z - rusher.pos.z).normalize_or_zero())
-                                .unwrap_or(r_to_b);
-                            let side_sign = if side.dot(to_qb) >= 0.0 { 1.0 } else { -1.0 };
-                            let swim_dir = (side * side_sign * 0.72 + to_qb * 0.68).normalize_or_zero();
-                            impulse_accum.push((rusher.entity, swim_dir * (4.4 * rusher.attrs.mass_kg)));
-                            impulse_accum.push((blocker.entity, -side * side_sign * (1.8 * blocker.attrs.mass_kg)));
-                            shed_updates.push((rusher.entity, 0.72));
-                            stagger_updates.push((blocker.entity, 0.36));
-                            rush_timer_updates.push((rusher.entity, 1.35));
+                            // Choose authentic pass-rush move: manual skill OR position-authentic AI move!
+                            let chosen_move = match rusher.active_skill {
+                                Some(SkillMoveKind::PassRushBull) => TrenchActionKind::DlBullRush,
+                                Some(SkillMoveKind::PassRushSwimLeft) => {
+                                    TrenchActionKind::DlSwimLeft
+                                }
+                                Some(SkillMoveKind::PassRushSwimRight) => {
+                                    TrenchActionKind::DlSwimRight
+                                }
+                                Some(SkillMoveKind::PassRushRipLeft) => TrenchActionKind::DlRipLeft,
+                                Some(SkillMoveKind::PassRushRipRight) => {
+                                    TrenchActionKind::DlRipRight
+                                }
+                                Some(SkillMoveKind::PassRushSpin) => TrenchActionKind::DlSpinMove,
+                                _ => match rusher.dl_rush_style {
+                                    DlRushStyle::PowerBull => TrenchActionKind::DlBullRush,
+                                    DlRushStyle::CounterSpin => TrenchActionKind::DlSpinMove,
+                                    DlRushStyle::EdgeDipRip => {
+                                        if qb_side_sign < 0.0 {
+                                            TrenchActionKind::DlRipLeft
+                                        } else {
+                                            TrenchActionKind::DlRipRight
+                                        }
+                                    }
+                                    DlRushStyle::FinesseSwim | DlRushStyle::HandFight => {
+                                        if rusher.is_edge_rusher && rng.random::<f32>() < 0.45 {
+                                            if qb_side_sign < 0.0 {
+                                                TrenchActionKind::DlRipLeft
+                                            } else {
+                                                TrenchActionKind::DlRipRight
+                                            }
+                                        } else if qb_side_sign < 0.0 {
+                                            TrenchActionKind::DlSwimLeft
+                                        } else {
+                                            TrenchActionKind::DlSwimRight
+                                        }
+                                    }
+                                },
+                            };
+
+                            match chosen_move {
+                                TrenchActionKind::DlBullRush => {
+                                    impulse_accum.push((
+                                        blocker.entity,
+                                        r_to_b * (2.6 * blocker.attrs.mass_kg),
+                                    ));
+                                    impulse_accum.push((
+                                        rusher.entity,
+                                        to_qb * (2.0 * rusher.attrs.mass_kg),
+                                    ));
+                                    trench_action_updates.push((
+                                        rusher.entity,
+                                        TrenchActionKind::DlBullRush,
+                                        0.52,
+                                        true,
+                                    ));
+                                    trench_action_updates.push((
+                                        blocker.entity,
+                                        TrenchActionKind::OlAnchorRecoil,
+                                        0.52,
+                                        true,
+                                    ));
+                                    shed_updates.push((rusher.entity, 0.58));
+                                    stagger_updates.push((blocker.entity, 0.45));
+                                }
+                                TrenchActionKind::DlSpinMove => {
+                                    let spin_dir =
+                                        (side * qb_side_sign * 0.65 + to_qb * 0.76)
+                                            .normalize_or_zero();
+                                    impulse_accum.push((
+                                        rusher.entity,
+                                        spin_dir * (2.8 * rusher.attrs.mass_kg),
+                                    ));
+                                    impulse_accum.push((
+                                        blocker.entity,
+                                        -side * qb_side_sign * (1.4 * blocker.attrs.mass_kg),
+                                    ));
+                                    trench_action_updates.push((
+                                        rusher.entity,
+                                        TrenchActionKind::DlSpinMove,
+                                        0.54,
+                                        true,
+                                    ));
+                                    trench_action_updates.push((
+                                        blocker.entity,
+                                        TrenchActionKind::Staggered,
+                                        0.45,
+                                        true,
+                                    ));
+                                    shed_updates.push((rusher.entity, 0.85));
+                                    stagger_updates.push((blocker.entity, 0.45));
+                                }
+                                TrenchActionKind::DlRipLeft | TrenchActionKind::DlRipRight => {
+                                    let dir_sign = if chosen_move == TrenchActionKind::DlRipLeft {
+                                        -1.0
+                                    } else {
+                                        1.0
+                                    };
+                                    let rip_dir = (side * dir_sign * 0.58 + to_qb * 0.82)
+                                        .normalize_or_zero();
+                                    impulse_accum.push((
+                                        rusher.entity,
+                                        rip_dir * (2.7 * rusher.attrs.mass_kg),
+                                    ));
+                                    impulse_accum.push((
+                                        blocker.entity,
+                                        -side * dir_sign * (1.2 * blocker.attrs.mass_kg),
+                                    ));
+                                    trench_action_updates.push((
+                                        rusher.entity,
+                                        chosen_move,
+                                        0.52,
+                                        true,
+                                    ));
+                                    trench_action_updates.push((
+                                        blocker.entity,
+                                        TrenchActionKind::Staggered,
+                                        0.42,
+                                        true,
+                                    ));
+                                    shed_updates.push((rusher.entity, 0.82));
+                                    stagger_updates.push((blocker.entity, 0.40));
+                                }
+                                _ => {
+                                    // Swim Left or Right!
+                                    let dir_sign = if chosen_move == TrenchActionKind::DlSwimLeft {
+                                        -1.0
+                                    } else {
+                                        1.0
+                                    };
+                                    let swim_dir = (side * dir_sign * 0.76 + to_qb * 0.65)
+                                        .normalize_or_zero();
+                                    impulse_accum.push((
+                                        rusher.entity,
+                                        swim_dir * (2.6 * rusher.attrs.mass_kg),
+                                    ));
+                                    impulse_accum.push((
+                                        blocker.entity,
+                                        -side * dir_sign * (1.4 * blocker.attrs.mass_kg),
+                                    ));
+                                    trench_action_updates.push((
+                                        rusher.entity,
+                                        chosen_move,
+                                        0.52,
+                                        true,
+                                    ));
+                                    trench_action_updates.push((
+                                        blocker.entity,
+                                        TrenchActionKind::Staggered,
+                                        0.42,
+                                        true,
+                                    ));
+                                    shed_updates.push((rusher.entity, 0.80));
+                                    stagger_updates.push((blocker.entity, 0.42));
+                                }
+                            }
+                            trench_impact_updates.push((rusher.entity, 0.16));
+                            trench_impact_updates.push((blocker.entity, 0.22));
+                            trench_pad_pop_intensity = trench_pad_pop_intensity.max(0.56);
+                            rush_timer_updates.push((rusher.entity, 1.55));
                         } else {
-                            rush_timer_updates.push((rusher.entity, rng.random_range(0.75..1.15)));
+                            // OL STONES THE RUSH MOVE: crisp counter re-punch jolting the rusher!
+                            impulse_accum
+                                .push((rusher.entity, -r_to_b * (1.55 * rusher.attrs.mass_kg)));
+                            trench_action_updates.push((
+                                blocker.entity,
+                                TrenchActionKind::OlPassPunch,
+                                0.36,
+                                true,
+                            ));
+                            trench_impact_updates.push((rusher.entity, 0.18));
+                            trench_pad_pop_intensity = trench_pad_pop_intensity.max(0.40);
+                            rush_timer_updates.push((rusher.entity, rng.random_range(0.90..1.35)));
+                        }
+                    }
+                }
+
+                // --- RUN-DEFENSE STACK-AND-SHED! Engaged DL throws off blocker as RB nears the hole! ---
+                if let Some(rb_pos) = non_qb_carrier_pos {
+                    let (dl_opt, ol_opt, d_to_o) = if !a_is_offense && b.run_block_push.is_some() {
+                        (Some(a), Some(b), dir_ab)
+                    } else if a_is_offense && a.run_block_push.is_some() {
+                        (Some(b), Some(a), -dir_ab)
+                    } else {
+                        (None, None, Vec3::ZERO)
+                    };
+                    if let (Some(dl), Some(ol)) = (dl_opt, ol_opt) {
+                        let rb_dist = dl.pos.distance(rb_pos);
+                        if rb_dist < 5.0 && dl.rush_move_timer <= 0.0 && play_clock.live_elapsed > 1.05
+                        {
+                            let mut rng = rand::rng();
+                            let dl_shed_skill =
+                                (dl.attrs.strength + dl.attrs.tackle_power) * 0.5;
+                            let ol_hold_skill = (ol.attrs.block_power + ol.attrs.strength) * 0.5;
+                            let prox_bonus = ((5.0 - rb_dist) / 5.0) * 0.24;
+                            let prob = (0.20 + (dl_shed_skill - ol_hold_skill) * 0.011 + prox_bonus)
+                                .clamp(0.12, 0.74);
+                            if rng.random::<f32>() < prob {
+                                let side = Vec3::new(-d_to_o.z, 0.0, d_to_o.x);
+                                let to_rb = Vec3::new(
+                                    rb_pos.x - dl.pos.x,
+                                    0.0,
+                                    rb_pos.z - dl.pos.z,
+                                )
+                                .normalize_or_zero();
+                                let sgn = if side.dot(to_rb) >= 0.0 { 1.0 } else { -1.0 };
+                                let shed_anim = if sgn < 0.0 {
+                                    TrenchActionKind::DlSwimLeft
+                                } else {
+                                    TrenchActionKind::DlSwimRight
+                                };
+                                let burst = (side * sgn * 0.65 + to_rb * 0.75).normalize_or_zero();
+                                impulse_accum.push((dl.entity, burst * (2.5 * dl.attrs.mass_kg)));
+                                impulse_accum
+                                    .push((ol.entity, -side * sgn * (1.3 * ol.attrs.mass_kg)));
+                                trench_action_updates.push((dl.entity, shed_anim, 0.46, true));
+                                trench_action_updates.push((
+                                    ol.entity,
+                                    TrenchActionKind::Staggered,
+                                    0.38,
+                                    true,
+                                ));
+                                shed_updates.push((dl.entity, 0.74));
+                                stagger_updates.push((ol.entity, 0.34));
+                                trench_impact_updates.push((ol.entity, 0.16));
+                                rush_timer_updates.push((dl.entity, 1.45));
+                            } else {
+                                rush_timer_updates
+                                    .push((dl.entity, rng.random_range(0.75..1.15)));
+                            }
                         }
                     }
                 }
@@ -810,11 +1427,50 @@ pub fn apply_blocking_and_tackling(
         }
     }
 
-    // Apply accumulated forces/impulses/staggers/sheds
-    for (entity, face_dir) in engaged_entities {
+    // Apply accumulated trench combat state, forces, impulses, staggers, and sheds
+    for (entity, face_dir, partner) in engaged_entities {
         if let Ok((_, mut p, _, _, _, _)) = players.get_mut(entity) {
             p.is_engaged_blocking = true;
             p.engaged_face_dir = face_dir;
+            p.trench_partner = Some(partner);
+        }
+    }
+    // Advance trench_engage_time for engaged linemen; smoothly clear for disengaged ones!
+    for (_, mut p, _, _, _, _) in &mut players {
+        if p.is_engaged_blocking {
+            p.trench_engage_time += dt;
+        } else {
+            p.trench_engage_time = 0.0;
+            p.trench_partner = None;
+            p.trench_leverage *= (1.0 - dt * 6.0).max(0.0);
+            if p.trench_action_timer <= 0.0 {
+                p.trench_action = TrenchActionKind::None;
+            }
+        }
+    }
+    for (entity, action, dur, force_override) in trench_action_updates {
+        if let Ok((_, mut p, _, _, _, _)) = players.get_mut(entity) {
+            if force_override || p.trench_action_timer <= 0.0 {
+                p.trench_action = action;
+                if dur > 0.0 {
+                    p.trench_action_timer = dur;
+                }
+            }
+        }
+    }
+    for (entity, lev) in trench_leverage_updates {
+        if let Ok((_, mut p, _, _, _, _)) = players.get_mut(entity) {
+            p.trench_leverage += (lev - p.trench_leverage) * (dt * 8.0).min(1.0);
+        }
+    }
+    for (entity, imp_t) in trench_impact_updates {
+        if let Ok((_, mut p, _, _, _, _)) = players.get_mut(entity) {
+            p.trench_impact_timer = p.trench_impact_timer.max(imp_t);
+        }
+    }
+    if trench_pad_pop_intensity > 0.01 {
+        if let Some(ref mut aud) = audio {
+            aud.play_heavy_hit(trench_pad_pop_intensity);
         }
     }
     for (entity, f) in force_accum {
@@ -856,6 +1512,11 @@ pub fn apply_blocking_and_tackling(
         ragdoll_writer.write(msg);
     }
     if let Some(fumble_team) = cause_fumble_team {
+        if let Some(ff_e) = cause_fumble_by {
+            if let Ok((_, fp, _, _, _, _)) = players.get(ff_e) {
+                stat_tracker.forced_fumble_by = Some(StatPlayerRef::from_player(fp));
+            }
+        }
         *ball_state = BallState::LooseFumble {
             last_team: fumble_team,
             impetus_team: fumble_team,

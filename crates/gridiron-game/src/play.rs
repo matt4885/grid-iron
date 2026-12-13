@@ -14,7 +14,7 @@ use crate::field::{DefensiveStCall, MatchState};
 use crate::officiating::{OfficiatingEventMessage, OfficiatingState, PendingPenaltyDecision};
 use crate::player::mesh::{spawn_player_entity, PlayerVisualAssets};
 use crate::player::{
-    horizontal_dir_to_yaw, ControlState, FootballPlayer, HuddleBreakTarget, PlayPhase,
+    horizontal_dir_to_yaw, ControlState, DlRushStyle, FootballPlayer, HuddleBreakTarget, PlayPhase,
     PlayerControlIntent,
 };
 
@@ -27,11 +27,17 @@ impl Plugin for PlayPlugin {
             .init_resource::<PreferredControlSlot>()
             .init_resource::<CpuCoordinatorState>()
             .init_resource::<HuddleBreakState>()
+            .init_resource::<PreSnapChessState>()
             .init_resource::<LivePlayStatTracker>()
             .add_message::<SnapBallMessage>()
             .add_message::<ResetFormationMessage>()
             .add_message::<BreakHuddleMessage>()
             .add_message::<SkipHuddleBreakMessage>()
+            .add_message::<FlipPlayMessage>()
+            .add_message::<QuickAudibleMessage>()
+            .add_message::<ApplyHotRouteMessage>()
+            .add_message::<TriggerMotionMessage>()
+            .add_message::<ApplyDefenseAdjustMessage>()
             .add_systems(OnEnter(PlayPhase::PlayCall), spawn_huddle_on_playcall)
             .add_systems(OnEnter(PlayPhase::PreSnap), spawn_formation_on_presnap)
             .add_systems(
@@ -42,16 +48,21 @@ impl Plugin for PlayPlugin {
                         handle_reset_formation_message,
                         handle_break_huddle_message,
                         handle_skip_huddle_break,
+                        handle_presnap_chess_messages,
+                        tick_presnap_motion,
                         tick_huddle_break_completion,
                         tick_cpu_presnap_coordinator,
                         handle_snap_ball_message,
                     )
                         .chain(),
+                    tick_clock_plays_live,
                     track_live_carrier_for_stats,
                     handle_play_dead_messages,
                     tick_play_dead_timer,
-                    draw_presnap_play_art,
-                    draw_huddle_spot_marker,
+                    draw_presnap_play_art
+                        .run_if(in_state(crate::replay::GamePauseState::Running)),
+                    draw_huddle_spot_marker
+                        .run_if(in_state(crate::replay::GamePauseState::Running)),
                 ),
             )
             .add_systems(FixedUpdate, run_player_ai);
@@ -70,6 +81,85 @@ pub struct BreakHuddleMessage;
 #[derive(Message)]
 pub struct SkipHuddleBreakMessage;
 
+#[derive(Message, Debug, Clone, Copy)]
+pub struct FlipPlayMessage;
+
+#[derive(Message, Debug, Clone, Copy)]
+pub struct QuickAudibleMessage {
+    pub is_offense: bool,
+    pub play_idx: usize,
+}
+
+#[derive(Message, Debug, Clone, Copy)]
+pub struct ApplyHotRouteMessage {
+    pub slot_index: usize,
+    pub route: HotRouteKind,
+}
+
+#[derive(Message, Debug, Clone, Copy)]
+pub struct TriggerMotionMessage;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefenseAdjustKind {
+    Press,
+    OffCoverage,
+    ShowBlitz,
+    PassCommit,
+    ShiftDlLeft,
+    ShiftDlRight,
+}
+
+impl DefenseAdjustKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            DefenseAdjustKind::Press => "PRESS COVERAGE",
+            DefenseAdjustKind::OffCoverage => "OFF CUSHION",
+            DefenseAdjustKind::ShowBlitz => "SHOW BLITZ",
+            DefenseAdjustKind::PassCommit => "PASS COMMIT",
+            DefenseAdjustKind::ShiftDlLeft => "SHIFT DL LEFT",
+            DefenseAdjustKind::ShiftDlRight => "SHIFT DL RIGHT",
+        }
+    }
+}
+
+#[derive(Message, Debug, Clone, Copy)]
+pub struct ApplyDefenseAdjustMessage {
+    pub kind: DefenseAdjustKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PreSnapMenuMode {
+    #[default]
+    None,
+    Audibles,
+    HotRouteSelectReceiver,
+    HotRouteSelectRoute(usize),
+    DefenseAdjust,
+}
+
+/// Live pre-snap chess state (audibles, hot routes, motion, defensive shells).
+#[derive(Resource, Default, Debug, Clone)]
+pub struct PreSnapChessState {
+    pub menu_mode: PreSnapMenuMode,
+    pub motion_entity: Option<Entity>,
+    pub motion_slot_idx: Option<usize>,
+    pub motion_target_x: f32,
+    pub motion_mirror_defender: Option<Entity>,
+    pub motion_defender_target_x: f32,
+    pub motion_cycle_idx: usize,
+    pub last_adjustment_label: String,
+}
+
+impl PreSnapChessState {
+    pub fn reset_for_play(&mut self) {
+        self.menu_mode = PreSnapMenuMode::None;
+        self.motion_entity = None;
+        self.motion_slot_idx = None;
+        self.motion_mirror_defender = None;
+        self.last_adjustment_label.clear();
+    }
+}
+
 /// Tracks the authentic break-the-huddle transition after selecting a play in `PlayPhase::PlayCall`.
 #[derive(Resource, Default)]
 pub struct HuddleBreakState {
@@ -85,6 +175,15 @@ pub struct HuddleBreakState {
 #[derive(Resource, Default)]
 pub struct PlayClock {
     pub live_elapsed: f32,
+    /// Seconds elapsed since the live ball carrier crossed the line of scrimmage (or turnover return began).
+    pub carrier_past_los_time: f32,
+}
+
+impl PlayClock {
+    pub fn reset(&mut self) {
+        self.live_elapsed = 0.0;
+        self.carrier_past_los_time = 0.0;
+    }
 }
 
 /// Remembers which slot the player prefers to control on Offense and on Defense
@@ -150,6 +249,8 @@ pub struct LivePlayStatTracker {
     pub last_off_carrier: Option<StatPlayerRef>,
     pub last_def_carrier: Option<StatPlayerRef>,
     pub tackler: Option<StatPlayerRef>,
+    pub assist_tacklers: Vec<StatPlayerRef>,
+    pub forced_fumble_by: Option<StatPlayerRef>,
     pub kicker: Option<StatPlayerRef>,
     pub pass_was_forward: bool,
     pub pass_completed: bool,
@@ -219,7 +320,25 @@ fn commit_resolved_play_stats(
         return;
     }
 
+    if let Some(ref ff) = tracker.forced_fumble_by {
+        match_state
+            .stats
+            .record_forced_fumble(ff.team, ff.as_tuple());
+    }
+
     if snap_kind != SnapKind::Scrimmage {
+        // Still credit defensive/special-teams tackles on kickoffs & punts
+        if let Some(ref tackler) = tracker.tackler {
+            let is_solo = tracker.assist_tacklers.is_empty();
+            match_state
+                .stats
+                .record_tackle_detailed(tackler.team, tackler.as_tuple(), is_solo, false);
+            for ast in &tracker.assist_tacklers {
+                match_state
+                    .stats
+                    .record_tackle_detailed(ast.team, ast.as_tuple(), false, false);
+            }
+        }
         return;
     }
 
@@ -265,19 +384,33 @@ fn commit_resolved_play_stats(
     } else if matches!(
         outcome,
         PlayOutcome::TackledAt { .. }
+            | PlayOutcome::SackedAt { .. }
             | PlayOutcome::OutOfBoundsAt { .. }
             | PlayOutcome::Touchdown
             | PlayOutcome::Safety
     ) {
         if let Some(ref carrier) = tracker.last_off_carrier {
-            let is_sack = carrier.position == Position::Qb && yds < 0;
+            let is_sack = matches!(outcome, PlayOutcome::SackedAt { .. })
+                || (carrier.position == Position::Qb && yds < 0);
             match_state
                 .stats
                 .record_rush_play(off_team, carrier.as_tuple(), yds, is_off_td);
             if let Some(ref tackler) = tracker.tackler {
-                match_state
-                    .stats
-                    .record_tackle(tackler.team, tackler.as_tuple(), is_sack);
+                let is_solo = tracker.assist_tacklers.is_empty();
+                match_state.stats.record_tackle_detailed(
+                    tackler.team,
+                    tackler.as_tuple(),
+                    is_solo,
+                    is_sack,
+                );
+                for ast in &tracker.assist_tacklers {
+                    match_state.stats.record_tackle_detailed(
+                        ast.team,
+                        ast.as_tuple(),
+                        false,
+                        false,
+                    );
+                }
             }
             return;
         }
@@ -307,9 +440,15 @@ fn commit_resolved_play_stats(
     }
 
     if let Some(ref tackler) = tracker.tackler {
+        let is_solo = tracker.assist_tacklers.is_empty();
         match_state
             .stats
-            .record_tackle(tackler.team, tackler.as_tuple(), false);
+            .record_tackle_detailed(tackler.team, tackler.as_tuple(), is_solo, false);
+        for ast in &tracker.assist_tacklers {
+            match_state
+                .stats
+                .record_tackle_detailed(ast.team, ast.as_tuple(), false, false);
+        }
     }
 }
 
@@ -326,6 +465,31 @@ pub fn choose_cpu_offense_call(
             .position(|p| p.id == id)
             .unwrap_or(0)
     };
+
+    // Late-game Victory Kneel (leading inside 1:15 in Q4 with opponent out of timeouts)
+    if rules.snap_kind == SnapKind::Scrimmage && rules.clock.quarter == 4 {
+        let cpu_score = match rules.possession {
+            TeamSide::Home => rules.home_score,
+            TeamSide::Away => rules.away_score,
+        };
+        let opp_score = match rules.possession {
+            TeamSide::Home => rules.away_score,
+            TeamSide::Away => rules.home_score,
+        };
+        let opp_tos = rules.timeouts_for(rules.possession.opponent());
+        if cpu_score > opp_score && rules.clock.quarter_secs <= 75.0 && opp_tos == 0 && rules.down <= 3 {
+            return (None, idx_by_id("qb_kneel"));
+        }
+        // Trailing with running clock and <24s left -> Clock Spike on 1st/2nd down!
+        if cpu_score < opp_score
+            && rules.clock.clock_running
+            && rules.clock.quarter_secs <= 24.0
+            && rules.down <= 2
+            && rules.line_of_scrimmage_yd >= 45.0
+        {
+            return (None, idx_by_id("clock_spike"));
+        }
+    }
 
     // 4th-down special teams decision
     if rules.snap_kind == SnapKind::Scrimmage && rules.down >= 4 {
@@ -358,16 +522,18 @@ pub fn choose_cpu_offense_call(
 
     // Goal-line or short yardage
     if rules.snap_kind == SnapKind::TwoPointConversion || los >= 95.0 || ytg <= 2.5 {
-        let pick = if r < 0.25 {
+        let pick = if r < 0.22 {
+            "goal_line_fb_dive"
+        } else if r < 0.38 {
             "power_dive"
-        } else if r < 0.45 {
+        } else if r < 0.54 {
+            "red_zone_fade"
+        } else if r < 0.68 {
             "inside_zone"
-        } else if r < 0.62 {
-            "counter_left"
-        } else if r < 0.80 {
+        } else if r < 0.82 {
             "quick_slants"
         } else {
-            "mesh_cross"
+            "rpo_slant"
         };
         return (None, idx_by_id(pick));
     }
@@ -382,45 +548,59 @@ pub fn choose_cpu_offense_call(
 
     // Passing down (3rd & long or 2nd & very long)
     if (rules.down >= 3 && ytg >= 6.5) || ytg >= 12.0 {
-        let pick = if r < 0.20 {
+        let pick = if r < 0.14 {
             "quick_slants"
-        } else if r < 0.38 {
+        } else if r < 0.26 {
             "mesh_cross"
-        } else if r < 0.56 {
+        } else if r < 0.38 {
+            "hb_screen"
+        } else if r < 0.50 {
+            "te_seam_stick"
+        } else if r < 0.62 {
             "curl_flats"
         } else if r < 0.74 {
             "corner_flood"
-        } else if r < 0.88 {
-            "pa_post"
+        } else if r < 0.86 {
+            "pa_deep_cross"
         } else {
             "four_verticals"
         };
         return (None, idx_by_id(pick));
     }
 
-    // Standard down: balanced mix across all 12 playbook designs
-    let pick = if r < 0.14 {
+    // Standard down: balanced mix across the expanded 20+ scrimmage playbook
+    let pick = if r < 0.09 {
         "inside_zone"
-    } else if r < 0.26 {
+    } else if r < 0.17 {
         "sweep_right"
-    } else if r < 0.36 {
+    } else if r < 0.24 {
         "counter_left"
+    } else if r < 0.31 {
+        "hb_draw"
+    } else if r < 0.37 {
+        "jet_sweep"
     } else if r < 0.43 {
         "power_dive"
-    } else if r < 0.54 {
+    } else if r < 0.50 {
+        "rpo_slant"
+    } else if r < 0.57 {
         "quick_slants"
-    } else if r < 0.64 {
+    } else if r < 0.63 {
+        "wr_screen"
+    } else if r < 0.69 {
+        "hb_screen"
+    } else if r < 0.75 {
         "mesh_cross"
-    } else if r < 0.73 {
-        "hb_swing_flat"
-    } else if r < 0.82 {
-        "curl_flats"
+    } else if r < 0.80 {
+        "pa_boot_right"
+    } else if r < 0.85 {
+        "te_seam_stick"
     } else if r < 0.90 {
+        "curl_flats"
+    } else if r < 0.95 {
         "corner_flood"
-    } else if r < 0.96 {
-        "pa_post"
     } else {
-        "four_verticals"
+        "pa_deep_cross"
     };
     (None, idx_by_id(pick))
 }
@@ -455,13 +635,23 @@ pub fn choose_cpu_defense_call(
         return idx_by_id(pick);
     }
 
+    // End-of-half / end-of-game Hail Mary defense!
+    if (rules.clock.quarter == 2 || rules.clock.quarter >= 4)
+        && rules.clock.quarter_secs < 16.0
+        && rules.line_of_scrimmage_yd < 72.0
+    {
+        return idx_by_id("prevent_hail_mary");
+    }
+
     if rules.down >= 3 && rules.yards_to_go() >= 11.0 {
-        let pick = if r < 0.38 {
+        let pick = if r < 0.28 {
             "cover_4_prevent"
-        } else if r < 0.64 {
+        } else if r < 0.50 {
+            "dime_cover_2_man"
+        } else if r < 0.70 {
+            "nickel_cover_3"
+        } else if r < 0.86 {
             "tampa_2"
-        } else if r < 0.84 {
-            "cover_3_sky"
         } else {
             "zone_blitz"
         };
@@ -469,40 +659,46 @@ pub fn choose_cpu_defense_call(
     }
 
     if rules.down >= 3 && rules.yards_to_go() >= 7.0 {
-        let pick = if r < 0.26 {
-            "cover_3_sky"
-        } else if r < 0.48 {
-            "tampa_2"
+        let pick = if r < 0.20 {
+            "nickel_cover_3"
+        } else if r < 0.38 {
+            "cover_6_split"
+        } else if r < 0.54 {
+            "dime_cover_2_man"
         } else if r < 0.68 {
-            "cover_2_zone"
-        } else if r < 0.82 {
+            "tampa_2"
+        } else if r < 0.80 {
+            "edge_corner_blitz"
+        } else if r < 0.90 {
             "zone_blitz"
-        } else if r < 0.92 {
-            "double_agap_blitz"
         } else {
-            "cover_0_blitz"
+            "double_agap_blitz"
         };
         return idx_by_id(pick);
     }
 
-    let pick = if r < 0.20 {
+    let pick = if r < 0.14 {
         "cover_2_zone"
-    } else if r < 0.38 {
+    } else if r < 0.27 {
         "cover_3_sky"
-    } else if r < 0.52 {
+    } else if r < 0.39 {
+        "nickel_cover_3"
+    } else if r < 0.50 {
+        "cover_6_split"
+    } else if r < 0.60 {
         "tampa_2"
-    } else if r < 0.66 {
+    } else if r < 0.70 {
         "cover_1_man"
-    } else if r < 0.77 {
+    } else if r < 0.78 {
+        "qb_spy_contain"
+    } else if r < 0.85 {
         "zone_blitz"
-    } else if r < 0.86 {
-        "double_agap_blitz"
-    } else if r < 0.92 {
-        "cover_4_prevent"
+    } else if r < 0.91 {
+        "edge_corner_blitz"
     } else if r < 0.96 {
-        "cover_0_blitz"
+        "double_agap_blitz"
     } else {
-        "goal_line_stack"
+        "cover_0_blitz"
     };
     idx_by_id(pick)
 }
@@ -775,7 +971,7 @@ fn spawn_huddle_on_playcall(
 
     *ball_state = BallState::OnTeePreSnap;
     *throw_charge = ThrowChargeState::default();
-    play_clock.live_elapsed = 0.0;
+    play_clock.reset();
     huddle_break.active = false;
     huddle_break.pending_break_from_huddle = false;
     huddle_break.elapsed = 0.0;
@@ -785,8 +981,8 @@ fn spawn_huddle_on_playcall(
     let user_on_offense = control.user_team.is_none_or(|t| t == possession);
     let los_yd = match_state.rules.line_of_scrimmage_yd;
 
-    let off_form = match_state.active_offensive_play().formation.clone();
-    let def_form = match_state.active_defensive_play().formation.clone();
+    let off_form = match_state.active_offensive_play_resolved().formation;
+    let def_form = match_state.active_defensive_play_resolved().formation;
     let off_team_def = match_state.team(possession).clone();
     let def_team_def = match_state.team(defense_team).clone();
 
@@ -865,12 +1061,16 @@ fn spawn_huddle_on_playcall(
 }
 
 fn spawn_formation_on_presnap(
+    mut match_state: ResMut<MatchState>,
+    mut chess: ResMut<PreSnapChessState>,
     mut cpu_coord: ResMut<CpuCoordinatorState>,
     mut huddle_break: ResMut<HuddleBreakState>,
     mut reset_writer: MessageWriter<ResetFormationMessage>,
     mut break_writer: MessageWriter<BreakHuddleMessage>,
     existing_players: Query<Entity, With<FootballPlayer>>,
 ) {
+    chess.reset_for_play();
+    match_state.play_flipped = false;
     cpu_coord.presnap_elapsed = 0.0;
     cpu_coord.snap_timer = 4.2;
     if huddle_break.pending_break_from_huddle && existing_players.iter().next().is_some() {
@@ -911,7 +1111,7 @@ fn handle_break_huddle_message(
 
     *ball_state = BallState::OnTeePreSnap;
     *throw_charge = ThrowChargeState::default();
-    play_clock.live_elapsed = 0.0;
+    play_clock.reset();
 
     let possession = match_state.rules.possession;
     let defense_team = possession.opponent();
@@ -968,8 +1168,8 @@ fn handle_break_huddle_message(
     let off_yaw = horizontal_dir_to_yaw(Vec3::new(0.0, 0.0, drive_z));
     let def_yaw = horizontal_dir_to_yaw(Vec3::new(0.0, 0.0, -drive_z));
 
-    let off_form = match_state.active_offensive_play().formation.clone();
-    let def_form = match_state.active_defensive_play().formation.clone();
+    let off_form = match_state.active_offensive_play_resolved().formation;
+    let def_form = match_state.active_defensive_play_resolved().formation;
     let off_team_def = match_state.team(possession).clone();
     let def_team_def = match_state.team(defense_team).clone();
 
@@ -1054,12 +1254,28 @@ fn handle_break_huddle_message(
         } else {
             0.08 + ((idx % 4) as f32) * 0.025
         };
+        let slot_yaw = if matches!(slot.assignment, PlayAssignment::Holder)
+            || matches!(slot.assignment, PlayAssignment::Kicker { is_punt: false })
+        {
+            crate::kicking::kick_ball_spot_xz(match_state.rules.snap_kind, los_yd, possession)
+                .map(|spot| {
+                    let to_ball = Vec3::new(spot.x - dest_xz.x, 0.0, spot.z - dest_xz.z);
+                    if to_ball.length_squared() > 0.01 {
+                        horizontal_dir_to_yaw(to_ball.normalize())
+                    } else {
+                        off_yaw
+                    }
+                })
+                .unwrap_or(off_yaw)
+        } else {
+            off_yaw
+        };
         let jog_speed = (dist / 1.85).clamp(4.6, 8.2);
-        target_by_entity.insert(entity, (dest_xz, off_yaw));
+        target_by_entity.insert(entity, (dest_xz, slot_yaw));
         commands.entity(entity).insert((
             HuddleBreakTarget {
                 dest: dest_xz,
-                final_yaw: off_yaw,
+                final_yaw: slot_yaw,
                 start_delay,
                 elapsed: 0.0,
                 jog_speed,
@@ -1317,6 +1533,390 @@ fn handle_skip_huddle_break(
     );
 }
 
+/// Applies smooth in-place Pre-Snap Chess adjustments (Flip Play, Quick Audibles, Hot Routes,
+/// Pre-Snap Motion with Man-Coverage Mirroring, and Defensive Coverage/Front Shifts).
+fn handle_presnap_chess_messages(
+    mut commands: Commands,
+    phase: Res<State<PlayPhase>>,
+    mut match_state: ResMut<MatchState>,
+    mut chess: ResMut<PreSnapChessState>,
+    mut huddle_break: ResMut<HuddleBreakState>,
+    mut flip_reader: MessageReader<FlipPlayMessage>,
+    mut audible_reader: MessageReader<QuickAudibleMessage>,
+    mut hot_reader: MessageReader<ApplyHotRouteMessage>,
+    mut motion_reader: MessageReader<TriggerMotionMessage>,
+    mut def_reader: MessageReader<ApplyDefenseAdjustMessage>,
+    mut players: Query<(Entity, &mut FootballPlayer, &mut Transform)>,
+) {
+    if *phase.get() != PlayPhase::PreSnap {
+        flip_reader.clear();
+        audible_reader.clear();
+        hot_reader.clear();
+        motion_reader.clear();
+        def_reader.clear();
+        return;
+    }
+
+    let possession = match_state.rules.possession;
+    let defense_team = possession.opponent();
+    let los_yd = match_state.rules.line_of_scrimmage_yd;
+    let drive_z = drive_direction(possession);
+    let off_yaw = horizontal_dir_to_yaw(Vec3::new(0.0, 0.0, drive_z));
+    let def_yaw = horizontal_dir_to_yaw(Vec3::new(0.0, 0.0, -drive_z));
+    let no_player_collide = CollisionLayers::new(GameLayer::Player, [GameLayer::World]);
+
+    // 1. Flip Play (smooth in-place mirror!)
+    if flip_reader.read().count() > 0 && !match_state.rules.snap_kind.is_kick_play() {
+        match_state.play_flipped = !match_state.play_flipped;
+        let off_form = match_state.active_offensive_play_resolved().formation;
+        let def_form = match_state.active_defensive_play_resolved().formation;
+
+        for (e, mut fp, tf) in &mut players {
+            let slot_opt = if fp.team == possession {
+                off_form.slots.get(fp.slot_index)
+            } else {
+                def_form.slots.get(fp.slot_index)
+            };
+            if let Some(slot) = slot_opt {
+                fp.assignment = slot.assignment.clone();
+                fp.route_waypoint_idx = 0;
+                let (wx, raw_wz) = offense_local_to_world(
+                    los_yd,
+                    possession,
+                    slot.offset_yards.0,
+                    slot.offset_yards.1,
+                );
+                let wz = raw_wz.clamp(-FIELD_HALF_LENGTH_M + 2.0, FIELD_HALF_LENGTH_M - 2.0);
+                let dest = Vec3::new(wx, tf.translation.y, wz);
+                fp.start_world_pos = dest;
+                commands.entity(e).insert((
+                    no_player_collide,
+                    HuddleBreakTarget {
+                        dest,
+                        final_yaw: if fp.team == possession { off_yaw } else { def_yaw },
+                        start_delay: 0.0,
+                        elapsed: 0.0,
+                        jog_speed: 7.4,
+                        arrived: false,
+                        user_controlled: false,
+                    },
+                ));
+            }
+        }
+        huddle_break.active = true;
+        huddle_break.elapsed = 0.0;
+        chess.motion_entity = None;
+        chess.motion_mirror_defender = None;
+        let tag = if match_state.play_flipped { "FLIPPED" } else { "BASE" };
+        chess.last_adjustment_label = format!("PLAY {tag}");
+        match_state.last_headline = format!(
+            "PLAY FLIPPED ({tag}): {}",
+            match_state.active_offensive_play().name.to_uppercase()
+        );
+    }
+
+    // 2. Smooth In-Place Quick Audibles
+    for aud in audible_reader.read() {
+        if aud.is_offense {
+            match_state.offensive_play_idx = aud.play_idx;
+            if matches!(match_state.rules.snap_kind, SnapKind::Punt | SnapKind::FieldGoal) {
+                match_state.rules.snap_kind = SnapKind::Scrimmage;
+            }
+            let play = match_state.active_offensive_play_resolved();
+            for (e, mut fp, tf) in &mut players {
+                if fp.team == possession {
+                    if let Some(slot) = play.formation.slots.get(fp.slot_index) {
+                        fp.assignment = slot.assignment.clone();
+                        fp.route_waypoint_idx = 0;
+                        let (wx, wz) = offense_local_to_world(
+                            los_yd,
+                            possession,
+                            slot.offset_yards.0,
+                            slot.offset_yards.1,
+                        );
+                        let dest = Vec3::new(wx, tf.translation.y, wz);
+                        fp.start_world_pos = dest;
+                        commands.entity(e).insert((
+                            no_player_collide,
+                            HuddleBreakTarget {
+                                dest,
+                                final_yaw: off_yaw,
+                                start_delay: 0.0,
+                                elapsed: 0.0,
+                                jog_speed: 7.2,
+                                arrived: false,
+                                user_controlled: false,
+                            },
+                        ));
+                    }
+                }
+            }
+            huddle_break.active = true;
+            huddle_break.elapsed = 0.0;
+            chess.menu_mode = PreSnapMenuMode::None;
+            chess.last_adjustment_label = format!("AUDIBLE: {}", play.name.to_uppercase());
+            match_state.last_headline = format!("AUDIBLE CALLED: {}", play.name.to_uppercase());
+        } else {
+            match_state.defensive_play_idx = aud.play_idx;
+            match_state.defensive_st_call = DefensiveStCall::BaseDefense;
+            let play = match_state.active_defensive_play_resolved();
+            for (e, mut fp, tf) in &mut players {
+                if fp.team == defense_team {
+                    if let Some(slot) = play.formation.slots.get(fp.slot_index) {
+                        fp.assignment = slot.assignment.clone();
+                        fp.route_waypoint_idx = 0;
+                        let (wx, raw_wz) = offense_local_to_world(
+                            los_yd,
+                            possession,
+                            slot.offset_yards.0,
+                            slot.offset_yards.1,
+                        );
+                        let wz = raw_wz.clamp(-FIELD_HALF_LENGTH_M + 2.0, FIELD_HALF_LENGTH_M - 2.0);
+                        let dest = Vec3::new(wx, tf.translation.y, wz);
+                        fp.start_world_pos = dest;
+                        commands.entity(e).insert((
+                            no_player_collide,
+                            HuddleBreakTarget {
+                                dest,
+                                final_yaw: def_yaw,
+                                start_delay: 0.0,
+                                elapsed: 0.0,
+                                jog_speed: 7.2,
+                                arrived: false,
+                                user_controlled: false,
+                            },
+                        ));
+                    }
+                }
+            }
+            huddle_break.active = true;
+            huddle_break.elapsed = 0.0;
+            chess.menu_mode = PreSnapMenuMode::None;
+            chess.last_adjustment_label = format!("DEF AUDIBLE: {}", play.name.to_uppercase());
+            match_state.last_headline = format!("DEFENSE AUDIBLE: {}", play.name.to_uppercase());
+        }
+    }
+
+    // 3. Hot Routes (mutates receiver assignment in-place -> 3D play art & AI update immediately!)
+    for hr in hot_reader.read() {
+        let right_sign = offense_right_x(possession);
+        for (_, mut fp, tf) in &mut players {
+            if fp.team == possession && fp.slot_index == hr.slot_index && fp.position.is_eligible_receiver() {
+                let slot_right_yd = (tf.translation.x / 0.9144_f32) * right_sign;
+                fp.assignment = hr.route.to_assignment(slot_right_yd);
+                fp.route_waypoint_idx = 0;
+                chess.menu_mode = PreSnapMenuMode::None;
+                chess.last_adjustment_label =
+                    format!("HOT ROUTE: #{} {}", fp.jersey, hr.route.label());
+                match_state.last_headline = format!(
+                    "HOT ROUTE: {} #{} -> {}",
+                    fp.position.short_name(),
+                    fp.jersey,
+                    hr.route.label()
+                );
+                break;
+            }
+        }
+    }
+
+    // 4. Pre-Snap Motion (WR/TE/RB glides laterally; Man defenders mirror across!)
+    if motion_reader.read().count() > 0 && !match_state.rules.snap_kind.is_kick_play() {
+        let motion_candidates = [10usize, 8, 9, 7, 6];
+        let mut picked: Option<(Entity, usize, f32, String)> = None;
+        for offset in 0..motion_candidates.len() {
+            let slot_idx = motion_candidates[(chess.motion_cycle_idx + offset) % motion_candidates.len()];
+            if let Some((e, fp, tf)) = players.iter().find(|(_, p, _)| {
+                p.team == possession && p.slot_index == slot_idx && p.position.is_eligible_receiver()
+            }) {
+                let target_x = if tf.translation.x.abs() > 3.5 {
+                    (-tf.translation.x * 0.72).clamp(-FIELD_HALF_WIDTH_M + 3.0, FIELD_HALF_WIDTH_M - 3.0)
+                } else {
+                    let sign: f32 = if chess.motion_cycle_idx % 2 == 0 { 1.0 } else { -1.0 };
+                    (sign * 9.5_f32).clamp(-FIELD_HALF_WIDTH_M + 3.0, FIELD_HALF_WIDTH_M - 3.0)
+                };
+                picked = Some((e, slot_idx, target_x, format!("{} #{}", fp.position.short_name(), fp.jersey)));
+                chess.motion_cycle_idx = (chess.motion_cycle_idx + offset + 1) % motion_candidates.len();
+                break;
+            }
+        }
+        if let Some((mot_e, slot_idx, target_x, label)) = picked {
+            chess.motion_entity = Some(mot_e);
+            chess.motion_slot_idx = Some(slot_idx);
+            chess.motion_target_x = target_x;
+
+            // Check if a ManCoverage defender is assigned to this receiver -> authentic Man vs. Zone tell!
+            let mirror_def = players.iter().find_map(|(de, dp, _)| {
+                if dp.team == defense_team {
+                    if let PlayAssignment::ManCoverage { target_offense_slot, .. } = dp.assignment {
+                        if target_offense_slot == slot_idx {
+                            return Some(de);
+                        }
+                    }
+                }
+                None
+            });
+            chess.motion_mirror_defender = mirror_def;
+            chess.motion_defender_target_x = target_x;
+            chess.last_adjustment_label = format!("MOTION: {label}");
+            match_state.last_headline = format!("PRE-SNAP MOTION: {label}");
+        }
+    }
+
+    // 5. Defensive Coverage Shells & DL Front Shifts
+    for adj in def_reader.read() {
+        let right_x = offense_right_x(possession);
+        match adj.kind {
+            DefenseAdjustKind::Press => {
+                for (_, mut fp, mut tf) in &mut players {
+                    if fp.team == defense_team && matches!(fp.position, Position::Cb) {
+                        if let PlayAssignment::ManCoverage { ref mut cushion_yards, .. } = fp.assignment {
+                            *cushion_yards = 1.6;
+                        }
+                        let cur_yd = z_to_offense_yard(tf.translation.z, possession);
+                        let pressed_yd = (cur_yd - 2.2).max(los_yd + 1.15);
+                        tf.translation.z = offense_yard_to_z(pressed_yd, possession);
+                        fp.start_world_pos = tf.translation;
+                    }
+                }
+            }
+            DefenseAdjustKind::OffCoverage => {
+                for (_, mut fp, mut tf) in &mut players {
+                    if fp.team == defense_team && matches!(fp.position, Position::Cb) {
+                        if let PlayAssignment::ManCoverage { ref mut cushion_yards, .. } = fp.assignment {
+                            *cushion_yards = 6.5;
+                        }
+                        let cur_yd = z_to_offense_yard(tf.translation.z, possession);
+                        let off_yd = (cur_yd + 2.5).min(los_yd + 9.0);
+                        tf.translation.z = offense_yard_to_z(off_yd, possession);
+                        fp.start_world_pos = tf.translation;
+                    }
+                }
+            }
+            DefenseAdjustKind::ShowBlitz => {
+                for (_, mut fp, mut tf) in &mut players {
+                    if fp.team == defense_team
+                        && matches!(fp.position, Position::Ss | Position::Ilb | Position::Olb)
+                    {
+                        let cur_yd = z_to_offense_yard(tf.translation.z, possession);
+                        let tight_yd = (cur_yd - 2.8).max(los_yd + 1.4);
+                        tf.translation.z = offense_yard_to_z(tight_yd, possession);
+                        fp.start_world_pos = tf.translation;
+                    }
+                }
+            }
+            DefenseAdjustKind::PassCommit => {
+                for (_, mut fp, mut tf) in &mut players {
+                    if fp.team == defense_team && matches!(fp.position, Position::Fs | Position::Ss) {
+                        let cur_yd = z_to_offense_yard(tf.translation.z, possession);
+                        let deep_yd = (cur_yd + 3.0).min(los_yd + 18.0);
+                        tf.translation.z = offense_yard_to_z(deep_yd, possession);
+                        fp.start_world_pos = tf.translation;
+                    }
+                }
+            }
+            DefenseAdjustKind::ShiftDlLeft | DefenseAdjustKind::ShiftDlRight => {
+                let shift_m = if adj.kind == DefenseAdjustKind::ShiftDlLeft {
+                    -1.25 * right_x
+                } else {
+                    1.25 * right_x
+                };
+                for (_, mut fp, mut tf) in &mut players {
+                    if fp.team == defense_team && fp.position.is_defensive_line() {
+                        tf.translation.x = (tf.translation.x + shift_m)
+                            .clamp(-FIELD_HALF_WIDTH_M + 3.0, FIELD_HALF_WIDTH_M - 3.0);
+                        fp.start_world_pos = tf.translation;
+                    }
+                }
+            }
+        }
+        chess.menu_mode = PreSnapMenuMode::None;
+        chess.last_adjustment_label = adj.kind.label().to_string();
+        match_state.last_headline = format!("DEFENSE ADJUST: {}", adj.kind.label());
+    }
+}
+
+/// Smoothly glides the pre-snap motion receiver (and any mirroring Man-Coverage defender) across formation.
+fn tick_presnap_motion(
+    time: Res<Time>,
+    phase: Res<State<PlayPhase>>,
+    mut chess: ResMut<PreSnapChessState>,
+    mut players: Query<(&mut FootballPlayer, &mut Transform, &mut LinearVelocity)>,
+) {
+    if *phase.get() != PlayPhase::PreSnap {
+        return;
+    }
+    let dt = time.delta_secs();
+    if let Some(mot_e) = chess.motion_entity {
+        let mut arrived = false;
+        if let Ok((mut fp, mut tf, mut vel)) = players.get_mut(mot_e) {
+            let dx = chess.motion_target_x - tf.translation.x;
+            let step = 5.4 * dt;
+            if dx.abs() <= step.max(0.12) {
+                tf.translation.x = chess.motion_target_x;
+                vel.0 = Vec3::ZERO;
+                arrived = true;
+            } else {
+                let dir_x = dx.signum();
+                tf.translation.x += dir_x * step;
+                vel.0 = Vec3::new(dir_x * 5.4, 0.0, 0.0);
+                fp.facing_yaw = horizontal_dir_to_yaw(Vec3::new(dir_x, 0.0, 0.0));
+                tf.rotation = Quat::from_rotation_y(fp.facing_yaw);
+            }
+            fp.start_world_pos = tf.translation;
+        } else {
+            arrived = true;
+        }
+
+        if let Some(def_e) = chess.motion_mirror_defender {
+            if let Ok((mut dfp, mut dtf, mut dvel)) = players.get_mut(def_e) {
+                let dx = chess.motion_defender_target_x - dtf.translation.x;
+                let step = 5.1 * dt;
+                if dx.abs() <= step.max(0.15) {
+                    dtf.translation.x = chess.motion_defender_target_x;
+                    dvel.0 = Vec3::ZERO;
+                } else {
+                    dtf.translation.x += dx.signum() * step;
+                    dvel.0 = Vec3::new(dx.signum() * 5.1, 0.0, 0.0);
+                }
+                dfp.start_world_pos = dtf.translation;
+            }
+        }
+
+        if arrived {
+            chess.motion_entity = None;
+            chess.motion_mirror_defender = None;
+        }
+    }
+}
+
+/// Automatically resolves dedicated clock plays (`clock_spike` & `qb_kneel`) immediately after the snap reaches the QB.
+fn tick_clock_plays_live(
+    phase: Res<State<PlayPhase>>,
+    match_state: Res<MatchState>,
+    play_clock: Res<PlayClock>,
+    ball_state: Res<BallState>,
+    mut play_dead_writer: MessageWriter<PlayDeadMessage>,
+) {
+    if *phase.get() != PlayPhase::LivePlay {
+        return;
+    }
+    if !matches!(*ball_state, BallState::Held(_)) {
+        return;
+    }
+    let play_id = match_state.active_offensive_play().id.as_str();
+    if play_id == "clock_spike" && play_clock.live_elapsed >= 0.30 {
+        play_dead_writer.write(PlayDeadMessage {
+            outcome: PlayOutcome::QbSpike,
+        });
+    } else if play_id == "qb_kneel" && play_clock.live_elapsed >= 0.48 {
+        play_dead_writer.write(PlayDeadMessage {
+            outcome: PlayOutcome::VictoryKneel {
+                offense_yard: (match_state.rules.line_of_scrimmage_yd - 1.0).max(1.0),
+            },
+        });
+    }
+}
+
 fn tick_huddle_break_completion(
     mut commands: Commands,
     time: Res<Time>,
@@ -1468,7 +2068,10 @@ fn tick_match_clocks(
 ) {
     let cur_phase = *phase.get();
     // Pause clocks during MatchSetup, PlayCall playbook browsing, or Accept/Decline penalty prompts.
-    if matches!(cur_phase, PlayPhase::MatchSetup | PlayPhase::PlayCall)
+    if matches!(
+        cur_phase,
+        PlayPhase::MatchSetup | PlayPhase::SeasonHub | PlayPhase::PlayCall
+    )
         || officiating.pending_decision.is_some()
     {
         return;
@@ -1503,6 +2106,14 @@ fn tick_match_clocks(
         }
         ClockEvent::HalftimeReached => {
             match_state.last_headline = "HALFTIME — PRESS [ENTER] FOR 2ND HALF KICKOFF".to_string();
+        }
+        ClockEvent::OvertimeStarted(period) => {
+            match_state.last_headline = if period <= 1 {
+                "OVERTIME! SUDDEN-DEATH POSSESSION RULES — KICKOFF!".to_string()
+            } else {
+                format!("OVERTIME PERIOD {period} ({period}OT)!")
+            };
+            reset_writer.write(ResetFormationMessage);
         }
         ClockEvent::GameEnded => {
             match_state.last_headline = format!(
@@ -1549,7 +2160,7 @@ fn handle_reset_formation_message(
 
     *ball_state = BallState::OnTeePreSnap;
     *throw_charge = ThrowChargeState::default();
-    play_clock.live_elapsed = 0.0;
+    play_clock.reset();
 
     let possession = match_state.rules.possession;
     let defense_team = possession.opponent();
@@ -1613,8 +2224,8 @@ fn handle_reset_formation_message(
 
     match_state.last_headline = compute_presnap_headline(&match_state, &control);
 
-    let off_form = match_state.active_offensive_play().formation.clone();
-    let def_form = match_state.active_defensive_play().formation.clone();
+    let off_form = match_state.active_offensive_play_resolved().formation;
+    let def_form = match_state.active_defensive_play_resolved().formation;
     let off_team_def = match_state.team(possession).clone();
     let def_team_def = match_state.team(defense_team).clone();
 
@@ -1632,6 +2243,22 @@ fn handle_reset_formation_message(
 
         let (wx, wz) =
             offense_local_to_world(los_yd, possession, slot.offset_yards.0, slot.offset_yards.1);
+        let slot_yaw = if matches!(slot.assignment, PlayAssignment::Holder)
+            || matches!(slot.assignment, PlayAssignment::Kicker { is_punt: false })
+        {
+            crate::kicking::kick_ball_spot_xz(match_state.rules.snap_kind, los_yd, possession)
+                .map(|spot| {
+                    let to_ball = Vec3::new(spot.x - wx, 0.0, spot.z - wz);
+                    if to_ball.length_squared() > 0.01 {
+                        horizontal_dir_to_yaw(to_ball.normalize())
+                    } else {
+                        off_yaw
+                    }
+                })
+                .unwrap_or(off_yaw)
+        } else {
+            off_yaw
+        };
         let entity = spawn_player_entity(
             &mut commands,
             &mut meshes,
@@ -1641,7 +2268,7 @@ fn handle_reset_formation_message(
             slot,
             &resolved,
             Vec3::new(wx, 0.0, wz),
-            off_yaw,
+            slot_yaw,
         );
         if slot.position == Position::Qb {
             qb_fallback = Some(entity);
@@ -1724,7 +2351,7 @@ fn handle_snap_ball_message(
     mut off_writer: MessageWriter<OfficiatingEventMessage>,
     mut ball_state: ResMut<BallState>,
     mut play_clock: ResMut<PlayClock>,
-    players: Query<(Entity, &FootballPlayer, &Transform)>,
+    mut players: Query<(Entity, &mut FootballPlayer, &Transform)>,
 ) {
     if reader.read().count() == 0 || *phase.get() != PlayPhase::PreSnap || huddle_break.active {
         return;
@@ -1747,27 +2374,82 @@ fn handle_snap_ball_message(
     if let Some(qb) = qb_entity {
         officiating.reset_for_snap(&match_state.rules);
 
-        // Check if any defender lined up / crept across the neutral zone at the snap -> Offsides Free Play!
-        for (_, p, tf) in &players {
-            if p.team != possession {
+        // Assign distinct, position-authentic NFL pass-rush plans per snap so every DL on the
+        // front attacks differently (Edge Dip-Rip / Spin vs Interior Bull-Rush / Swim)!
+        let mut rng = rand::rng();
+        let mut offsides_detected: Option<(TeamSide, [f32; 3])> = None;
+        for (_, mut p, tf) in &mut players {
+            let awr_norm = ((p.attributes.awareness - 65.0) / 34.0).clamp(0.0, 1.0);
+            if p.team == possession {
+                // Offense knows the snap count: crisp, near-instant launch with tiny organic stagger (~0.02-0.06s).
+                p.snap_reaction_timer = if matches!(p.position, Position::C | Position::Qb) {
+                    rng.random_range(0.01..0.03)
+                } else {
+                    rng.random_range(0.02..0.06)
+                };
+            } else {
                 let pyd = z_to_offense_yard(tf.translation.z, possession);
-                if pyd < los_yd - 0.15 {
-                    off_writer.write(OfficiatingEventMessage(
-                        PlayEvent::PreSnapNeutralZoneBreach {
-                            team: p.team,
-                            world_pos: tf.translation.to_array(),
-                        },
-                    ));
-                    break;
+                if offsides_detected.is_none() && pyd < los_yd - 0.15 {
+                    offsides_detected = Some((p.team, tf.translation.to_array()));
+                }
+                if p.position.is_defensive_line()
+                    || matches!(p.assignment, PlayAssignment::PassRush { .. })
+                {
+                    // Defense reacts visually to ball movement (~0.09-0.17s) for a snappy ~0.60-0.72s edge get-off.
+                    let base_react = 0.15 - awr_norm * 0.04;
+                    p.snap_reaction_timer = (base_react + rng.random_range(-0.02..0.025)).clamp(0.08, 0.18);
+                    let roll: f32 = rng.random();
+                    p.dl_rush_style = match p.position {
+                        Position::De | Position::Olb => {
+                            if roll < 0.44 {
+                                DlRushStyle::EdgeDipRip
+                            } else if roll < 0.68 {
+                                DlRushStyle::CounterSpin
+                            } else if roll < 0.86 {
+                                DlRushStyle::PowerBull
+                            } else {
+                                DlRushStyle::FinesseSwim
+                            }
+                        }
+                        Position::Nt => {
+                            if roll < 0.65 {
+                                DlRushStyle::PowerBull
+                            } else {
+                                DlRushStyle::FinesseSwim
+                            }
+                        }
+                        _ => {
+                            // 3-tech DT / interior blitzers
+                            if roll < 0.42 {
+                                DlRushStyle::PowerBull
+                            } else if roll < 0.78 {
+                                DlRushStyle::FinesseSwim
+                            } else {
+                                DlRushStyle::EdgeDipRip
+                            }
+                        }
+                    };
+                    // Stagger initial pass-rush move windows across the front (~1.15-1.85s) so the
+                    // pocket holds cleanly for realistic NFL time-to-pressure (2.5-3.1s)!
+                    p.rush_move_timer = rng.random_range(1.15..1.85);
+                } else {
+                    // Linebackers & DBs read keys off the snap (~0.11-0.20s visual reaction).
+                    let base_react = 0.18 - awr_norm * 0.05;
+                    p.snap_reaction_timer = (base_react + rng.random_range(-0.02..0.025)).clamp(0.10, 0.21);
                 }
             }
+        }
+        if let Some((team, world_pos)) = offsides_detected {
+            off_writer.write(OfficiatingEventMessage(
+                PlayEvent::PreSnapNeutralZoneBreach { team, world_pos },
+            ));
         }
 
         *ball_state = BallState::Snapped {
             target_qb: qb,
             elapsed: 0.0,
         };
-        play_clock.live_elapsed = 0.0;
+        play_clock.reset();
         match_state.last_headline.clear();
         next_phase.set(PlayPhase::LivePlay);
     }
@@ -1810,7 +2492,12 @@ fn handle_play_dead_messages(
 
         match plan {
             PenaltyResolutionPlan::NoFlags => {
-                let resolution = match_state.rules.resolve_play(msg.outcome);
+                let mut resolution = match_state.rules.resolve_play(msg.outcome);
+                resolution.headline = format_sack_headline(
+                    resolution.headline,
+                    msg.outcome,
+                    stat_tracker.tackler.as_ref(),
+                );
                 commit_resolved_play_stats(&mut match_state, &stat_tracker, msg.outcome, &resolution);
                 let q_ev = match_state.rules.check_quarter_expiration_after_play();
                 let raw_hl = match q_ev {
@@ -1818,6 +2505,13 @@ fn handle_play_dead_messages(
                         format!("{} — TWO-MINUTE WARNING!", resolution.headline)
                     }
                     ClockEvent::HalftimeReached => format!("{} — HALFTIME!", resolution.headline),
+                    ClockEvent::OvertimeStarted(p) => {
+                        if p <= 1 {
+                            format!("{} — OVERTIME!", resolution.headline)
+                        } else {
+                            format!("{} — {p}OT!", resolution.headline)
+                        }
+                    }
                     ClockEvent::GameEnded => format!("{} — FINAL!", resolution.headline),
                     ClockEvent::QuarterEnded(q) => format!("{} — END OF Q{q}!", resolution.headline),
                     _ => resolution.headline,
@@ -1862,12 +2556,19 @@ fn handle_play_dead_messages(
                     });
                     match_state.play_dead_timer = 2.4;
                 } else {
-                    let resolution = apply_penalty_decision(
+                    let mut resolution = apply_penalty_decision(
                         &mut match_state.rules,
                         msg.outcome,
                         &officiating.ledger.flags,
                         recommended_accept,
                     );
+                    if !recommended_accept {
+                        resolution.headline = format_sack_headline(
+                            resolution.headline,
+                            msg.outcome,
+                            stat_tracker.tackler.as_ref(),
+                        );
+                    }
                     if recommended_accept {
                         match_state
                             .stats
@@ -1884,6 +2585,13 @@ fn handle_play_dead_messages(
                     let raw_hl = match q_ev {
                         ClockEvent::HalftimeReached => {
                             format!("{} — HALFTIME!", resolution.headline)
+                        }
+                        ClockEvent::OvertimeStarted(p) => {
+                            if p <= 1 {
+                                format!("{} — OVERTIME!", resolution.headline)
+                            } else {
+                                format!("{} — {p}OT!", resolution.headline)
+                            }
                         }
                         ClockEvent::GameEnded => format!("{} — FINAL!", resolution.headline),
                         ClockEvent::QuarterEnded(q) => {
@@ -2101,20 +2809,33 @@ fn run_player_ai(
         knocked_down: bool,
         is_diving: bool,
         has_thrown_or_handed_off: bool,
+        first_run_wp_world: Option<Vec2>,
     }
 
     let snaps: Vec<AiSnap> = players
         .iter()
-        .map(|(e, p, _, tf, v)| AiSnap {
-            entity: e,
-            team: p.team,
-            slot: p.slot_index,
-            pos: p.position,
-            world_pos: tf.translation,
-            vel: v.0,
-            knocked_down: p.knocked_down,
-            is_diving: p.dive_kind.is_some(),
-            has_thrown_or_handed_off: p.has_thrown_or_handed_off,
+        .map(|(e, p, _, tf, v)| {
+            let first_run_wp_world = match &p.assignment {
+                PlayAssignment::BallCarrierRun { waypoints_yards } => {
+                    waypoints_yards.first().map(|&(rx, rf)| {
+                        let (wx, wz) = offense_local_to_world(los_yd, possession, rx, rf);
+                        Vec2::new(wx, wz)
+                    })
+                }
+                _ => None,
+            };
+            AiSnap {
+                entity: e,
+                team: p.team,
+                slot: p.slot_index,
+                pos: p.position,
+                world_pos: tf.translation,
+                vel: v.0,
+                knocked_down: p.knocked_down,
+                is_diving: p.dive_kind.is_some(),
+                has_thrown_or_handed_off: p.has_thrown_or_handed_off,
+                first_run_wp_world,
+            }
         })
         .collect();
 
@@ -2132,6 +2853,12 @@ fn run_player_ai(
             true
         }
     });
+    if carrier_past_los {
+        play_clock.carrier_past_los_time += dt;
+    } else {
+        play_clock.carrier_past_los_time = 0.0;
+    }
+    let carrier_past_los_time = play_clock.carrier_past_los_time;
 
     let mut queued_throw: Option<ThrowBallMessage> = None;
     let mut queued_handoff: Option<HandoffMessage> = None;
@@ -2142,10 +2869,18 @@ fn run_player_ai(
 
     for (entity, mut p, mut intent, tf, my_vel) in &mut players {
         if control.controlled == Some(entity) && !control.ai_takes_over_controlled {
+            p.snap_reaction_timer = 0.0;
             continue;
         }
         if p.knocked_down {
             intent.move_dir = Vec3::ZERO;
+            continue;
+        }
+        // Authentic human snap reaction / stance-uncoil window before AI explodes off the ball!
+        if p.snap_reaction_timer > 0.0 {
+            p.snap_reaction_timer = (p.snap_reaction_timer - dt).max(0.0);
+            intent.move_dir = Vec3::ZERO;
+            intent.sprint = false;
             continue;
         }
 
@@ -2183,9 +2918,19 @@ fn run_player_ai(
                             {
                                 let to_rb =
                                     Vec3::new(rb.world_pos.x - pos.x, 0.0, rb.world_pos.z - pos.z);
-                                intent.move_dir = to_rb.normalize_or_zero();
-                                intent.look_dir = intent.move_dir;
-                                if to_rb.length() < 2.2 || elapsed > 0.55 {
+                                let (lane_sign, _) = compute_run_handoff_mesh(
+                                    pos,
+                                    rb.world_pos,
+                                    rb.first_run_wp_world,
+                                    drive_z,
+                                );
+                                // Open up out of the RB's lane (step back & opposite the RB's mesh side)
+                                // instead of running head-on into the RB's capsule!
+                                intent.move_dir =
+                                    Vec3::new(-lane_sign * 0.72, 0.0, -drive_z * 0.69)
+                                        .normalize_or_zero();
+                                intent.look_dir = to_rb.normalize_or_zero();
+                                if (elapsed > 0.36 && to_rb.length() < 2.25) || elapsed > 0.85 {
                                     queued_handoff = Some(HandoffMessage {
                                         from: entity,
                                         to: rb.entity,
@@ -2249,10 +2994,10 @@ fn run_player_ai(
                         let cur_off_yd = z_to_offense_yard(pos.z, possession);
                         let can_climb_pocket = cur_off_yd < los_yd - 2.3 && !front_space_blocked;
 
-                        if to_drop.length() > 0.65 && elapsed < 1.10 {
+                        if to_drop.length() > 0.65 && elapsed < 1.45 {
                             // Phase 1: Compact rhythmic dropback to set depth
                             intent.move_dir = to_drop.normalize();
-                        } else if edge_pressure && can_climb_pocket && elapsed >= 0.95 {
+                        } else if edge_pressure && can_climb_pocket && elapsed >= 1.20 {
                             // Phase 2A: Signature Tom Brady POCKET CLIMB into dead space behind the guards!
                             let recenter_x = (-pos.x * 0.25).clamp(-0.35, 0.35);
                             intent.move_dir =
@@ -2267,7 +3012,7 @@ fn run_player_ai(
                             intent.move_dir = Vec3::ZERO;
                         }
 
-                        if (elapsed > 1.35 || nearest_rusher_dist < 2.9) && elapsed < 3.4 {
+                        if (elapsed > 1.75 || nearest_rusher_dist < 2.9) && elapsed < 4.0 {
                             let mut best_target: Option<(&AiSnap, f32)> = None;
                             for cand in snaps.iter().filter(|s| {
                                 s.team == possession
@@ -2289,7 +3034,7 @@ fn run_player_ai(
                             }
 
                             if let Some((wr, score)) = best_target {
-                                if score > 4.5 || nearest_rusher_dist < 2.6 || elapsed > 2.4 {
+                                if score > 4.5 || nearest_rusher_dist < 2.6 || elapsed > 2.85 {
                                     let origin = [pos.x, pos.y + 0.90, pos.z];
                                     let target = [
                                         wr.world_pos.x,
@@ -2303,7 +3048,7 @@ fn run_player_ai(
                                         let vel_vec = Vec3::from_array(v);
                                         // Brief Brady hitch/load windup (quicker under immediate rush!)
                                         p.ai_throw_windup_timer =
-                                            if nearest_rusher_dist < 2.2 { 0.14 } else { 0.24 };
+                                            if nearest_rusher_dist < 2.2 { 0.16 } else { 0.26 };
                                         p.ai_pending_throw_vel = Some(vel_vec);
                                         intent.move_dir = Vec3::ZERO;
                                         intent.look_dir =
@@ -2313,7 +3058,7 @@ fn run_player_ai(
                                 }
                             }
                         }
-                        if elapsed <= 3.4 {
+                        if elapsed <= 4.0 {
                             continue;
                         }
                     }
@@ -2325,19 +3070,51 @@ fn run_player_ai(
             let mut desired = Vec3::new(0.0, 0.0, target_dir_z);
 
             if is_offense {
+                let mut wp_idx = p.route_waypoint_idx;
                 if let PlayAssignment::BallCarrierRun {
                     ref waypoints_yards,
                 } = p.assignment
                 {
-                    if p.route_waypoint_idx < waypoints_yards.len() {
-                        let (rx, rf) = waypoints_yards[p.route_waypoint_idx];
+                    while wp_idx < waypoints_yards.len() {
+                        let (rx, rf) = waypoints_yards[wp_idx];
                         let (wx, wz) = offense_local_to_world(los_yd, possession, rx, rf);
                         let to_wp = Vec3::new(wx - pos.x, 0.0, wz - pos.z);
-                        if to_wp.length() < 1.6 {
-                            p.route_waypoint_idx += 1;
+                        let passed_wp_fwd = (pos.z - wz) * drive_z > 0.45 && (pos.x - wx).abs() < 3.6;
+                        if to_wp.length() < 1.65 || passed_wp_fwd {
+                            wp_idx += 1;
                         } else {
                             desired = to_wp.normalize();
+                            break;
                         }
+                    }
+                }
+                p.route_waypoint_idx = wp_idx;
+            }
+
+            // Smooth tangential teammate avoidance (especially around the QB right after a handoff!)
+            // so the ball carrier always slips cleanly around a teammate's hip instead of sticking.
+            let base_dir = desired.normalize_or_zero();
+            let right_perp = Vec3::new(-base_dir.z, 0.0, base_dir.x);
+            for mate in snaps
+                .iter()
+                .filter(|s| s.team == p.team && s.entity != entity && !s.knocked_down)
+            {
+                let to_mate = Vec3::new(mate.world_pos.x - pos.x, 0.0, mate.world_pos.z - pos.z);
+                let d = to_mate.length();
+                let is_qb_mate = mate.pos == Position::Qb;
+                let avoid_r = if is_qb_mate { 2.05 } else { 1.35 };
+                if d < avoid_r && d > 0.05 {
+                    let ahead = (to_mate / d).dot(base_dir);
+                    if is_qb_mate || ahead > 0.12 {
+                        let w = ((avoid_r - d) / avoid_r).clamp(0.0, 1.0);
+                        let side_away = if to_mate.dot(right_perp) >= 0.0 {
+                            -1.0
+                        } else {
+                            1.0
+                        };
+                        let strength = if is_qb_mate { 1.65 } else { 0.85 };
+                        desired += right_perp * (side_away * w * strength);
+                        desired -= (to_mate / d) * (w * if is_qb_mate { 0.65 } else { 0.25 });
                     }
                 }
             }
@@ -2437,7 +3214,11 @@ fn run_player_ai(
 
         // --- 3. PURSUIT IF CARRIER CROSSED LOS OR RETURN IS UNDERWAY ---
         if let Some(carrier) = carrier_snap {
-            if carrier.team != p.team && (carrier_past_los || match_state.rules.snap_kind.is_kick_play()) {
+            let carrier_dist = Vec2::new(carrier.world_pos.x - pos.x, carrier.world_pos.z - pos.z).length();
+            let pursue_diag_delay = (0.38 - (p.attributes.awareness / 100.0) * 0.22).clamp(0.12, 0.35);
+            let diagnosed_run = match_state.rules.snap_kind.is_kick_play()
+                || (carrier_past_los && (carrier_dist < 4.0 || carrier_past_los_time >= pursue_diag_delay));
+            if carrier.team != p.team && diagnosed_run {
                 let lead_pos = carrier.world_pos + carrier.vel * 0.24;
                 let to_c = Vec3::new(lead_pos.x - pos.x, 0.0, lead_pos.z - pos.z);
                 let dist_c = to_c.length();
@@ -2486,14 +3267,36 @@ fn run_player_ai(
 
         // --- 4. EXECUTE PLAY ASSIGNMENT ---
         match p.assignment.clone() {
-            PlayAssignment::Kicker { .. } | PlayAssignment::Holder => {
-                // After kicking, drift downfield as safety-net coverage!
+            PlayAssignment::Holder => {
+                // Holder stays kneeling cleanly through the live snap, hold & kick, then watches the uprights!
+                intent.move_dir = Vec3::ZERO;
+                let kick_done = matches!(
+                    *ball_state,
+                    BallState::KickInFlight { flight_time, .. } if flight_time > 0.45
+                );
                 let to_ball = Vec3::new(ball_pos.x - pos.x, 0.0, ball_pos.z - pos.z);
-                intent.move_dir = if to_ball.length() > 4.0 {
-                    to_ball.normalize() * 0.65
+                if kick_done && to_ball.length_squared() > 0.04 {
+                    intent.look_dir = to_ball.normalize();
                 } else {
-                    Vec3::ZERO
-                };
+                    intent.look_dir = Vec3::ZERO;
+                }
+            }
+
+            PlayAssignment::Kicker { .. } => {
+                let to_ball = Vec3::new(ball_pos.x - pos.x, 0.0, ball_pos.z - pos.z);
+                let is_fg_or_pat = matches!(
+                    match_state.rules.snap_kind,
+                    SnapKind::FieldGoal | SnapKind::ExtraPointKick
+                );
+                if p.kick_anim_timer > 0.0 || is_fg_or_pat {
+                    // Finish kick follow-through smoothly (and watch FG/PAT flight rather than sprinting into the line!)
+                    intent.move_dir = Vec3::ZERO;
+                } else if to_ball.length() > 4.0 {
+                    // On Kickoff/Punt, drift downfield as safety-net coverage after completing follow-through!
+                    intent.move_dir = to_ball.normalize() * 0.65;
+                } else {
+                    intent.move_dir = Vec3::ZERO;
+                }
                 intent.look_dir = to_ball.normalize_or_zero();
             }
 
@@ -2537,10 +3340,13 @@ fn run_player_ai(
             PlayAssignment::KickCoverage { lane_right_yd } => {
                 let (lane_x, _) = offense_local_to_world(los_yd, possession, lane_right_yd, 0.0);
                 // Once a punt bounces on the turf, gunners sprint directly to the rolling football to stop/down it!
+                // On a live Punt snap before the ball is kicked, gunners release immediately downfield in their lane!
                 let target = if kick_bounced {
                     predicted_ball_spot
                 } else if kick_in_flight {
                     Vec3::new(lane_x * 0.4 + predicted_ball_spot.x * 0.6, 0.0, predicted_ball_spot.z)
+                } else if match_state.rules.snap_kind == SnapKind::Punt {
+                    Vec3::new(lane_x, 0.0, pos.z + drive_z * 28.0)
                 } else {
                     ball_pos
                 };
@@ -2577,45 +3383,124 @@ fn run_player_ai(
 
             PlayAssignment::PassBlock { drop_depth_yards } => {
                 intent.low_pad_stance = true;
-                let anchor_x = p.start_world_pos.x;
+                // Authentic NFL Horseshoe Pocket Pass Protection:
+                // - Tackles (LT/RT) execute a 45-degree KICK-SLIDE set widening slightly outside to
+                //   cut off the edge speed-rush hoop, then RIDE edge rushers deep past the QB!
+                // - Interior OL (LG/RG/C) vertical-set to form a firm wall and slide to HELP double-team
+                //   an interior DT if uncovered!
+                let is_tackle = matches!(p.position, Position::Lt | Position::Rt);
+                let out_sign = if p.start_world_pos.x.abs() > 0.25 {
+                    p.start_world_pos.x.signum()
+                } else {
+                    0.0
+                };
+                let anchor_x = p.start_world_pos.x + if is_tackle { out_sign * 0.65 } else { 0.0 };
                 let anchor_z = p.start_world_pos.z - drive_z * yards_to_meters(drop_depth_yards);
+                let anchor = Vec3::new(anchor_x, 0.0, anchor_z);
                 let qb_pos = qb_snap
                     .map(|q| q.world_pos)
                     .unwrap_or(Vec3::new(0.0, 0.0, anchor_z - drive_z * 3.0));
 
+                // Score nearby pass rushers preferring unblocked threats in our protection lane!
                 let threat = snaps
                     .iter()
                     .filter(|s| s.team != p.team && !s.knocked_down)
                     .min_by(|a, b| {
-                        a.world_pos
-                            .distance_squared(pos)
-                            .total_cmp(&b.world_pos.distance_squared(pos))
+                        let lane_score = |r: &&AiSnap| {
+                            let dx = (r.world_pos.x - anchor_x).abs();
+                            let d = r.world_pos.distance(pos);
+                            let already_blocked = snaps.iter().any(|tm| {
+                                tm.team == p.team
+                                    && tm.entity != entity
+                                    && !tm.knocked_down
+                                    && tm.pos.is_offensive_line()
+                                    && tm.world_pos.distance(r.world_pos) < 1.25
+                            });
+                            // Uncovered interior OL happily slide to double-team a close DT (+1.6 penalty only)
+                            // while Tackles prioritize unblocked edge rushers!
+                            let blocked_pen = if already_blocked {
+                                if is_tackle { 4.2 } else { 1.75 }
+                            } else {
+                                0.0
+                            };
+                            d + dx * 0.45 + blocked_pen
+                        };
+                        lane_score(a).total_cmp(&lane_score(b))
                     });
 
-                if let Some(rusher) = threat.filter(|r| r.world_pos.distance(pos) < 5.5) {
-                    let to_qb = Vec3::new(
-                        qb_pos.x - rusher.world_pos.x,
-                        0.0,
-                        qb_pos.z - rusher.world_pos.z,
-                    )
-                    .normalize_or_zero();
-                    let block_spot = rusher.world_pos + to_qb * 0.9;
-                    let to_spot = Vec3::new(block_spot.x - pos.x, 0.0, block_spot.z - pos.z);
-                    intent.move_dir = if to_spot.length() > 0.25 {
-                        to_spot.normalize()
+                if let Some(rusher) = threat.filter(|r| r.world_pos.distance(pos) < 5.6) {
+                    let r_dist = rusher.world_pos.distance(pos);
+                    let cur_drop = (p.start_world_pos.z - pos.z) * drive_z;
+                    let target_drop = yards_to_meters(drop_depth_yards);
+                    // Initial Kick-Slide / Vertical Set window: explode smoothly back into the
+                    // horseshoe pocket FIRST (2-3.5 yards deep for Tackles!) before engaging!
+                    let kick_set_phase = !p.is_engaged_blocking
+                        && ((is_tackle
+                            && elapsed < 0.98
+                            && cur_drop < target_drop * 0.85
+                            && r_dist > 1.12)
+                            || (!is_tackle
+                                && elapsed < 0.65
+                                && cur_drop < target_drop * 0.75
+                                && r_dist > 1.15));
+
+                    if kick_set_phase {
+                        // Explosive kick-slide out of 2-point stance (not throttled by low-pad crawl!)
+                        intent.low_pad_stance = false;
+                        intent.sprint = is_tackle;
+                        let to_anchor = Vec3::new(anchor.x - pos.x, 0.0, anchor.z - pos.z);
+                        intent.move_dir = if to_anchor.length() > 0.20 {
+                            to_anchor.normalize()
+                        } else {
+                            Vec3::ZERO
+                        };
+                        intent.look_dir = Vec3::new(
+                            rusher.world_pos.x - pos.x,
+                            0.0,
+                            rusher.world_pos.z - pos.z,
+                        )
+                        .normalize_or_zero();
                     } else {
-                        Vec3::ZERO
-                    };
-                    intent.look_dir = Vec3::new(
-                        rusher.world_pos.x - pos.x,
-                        0.0,
-                        rusher.world_pos.z - pos.z,
-                    )
-                    .normalize_or_zero();
+                        // Intercept on the rusher->QB line, keeping horseshoe pocket depth!
+                        let to_qb = Vec3::new(
+                            qb_pos.x - rusher.world_pos.x,
+                            0.0,
+                            qb_pos.z - rusher.world_pos.z,
+                        )
+                        .normalize_or_zero();
+                        let mut block_spot = rusher.world_pos + to_qb * 1.05;
+                        // Tackles ride wide edge rushers outside & deep past the QB ("wash up the arc")
+                        if is_tackle {
+                            if (rusher.world_pos.x - qb_pos.x).abs() > 1.9 {
+                                block_spot.x += out_sign * 0.30;
+                            }
+                            let desired_edge_z = p.start_world_pos.z - drive_z * (target_drop * 0.65);
+                            if (block_spot.z - desired_edge_z) * drive_z > 0.0 {
+                                block_spot.z = block_spot.z * 0.45 + desired_edge_z * 0.55;
+                            }
+                        }
+                        // Never step forward ahead of our starting LOS line in pass pro!
+                        let max_fwd_z = p.start_world_pos.z - drive_z * 0.45;
+                        if (block_spot.z - max_fwd_z) * drive_z > 0.0 {
+                            block_spot.z = max_fwd_z;
+                        }
+                        let to_spot = Vec3::new(block_spot.x - pos.x, 0.0, block_spot.z - pos.z);
+                        intent.move_dir = if to_spot.length() > 0.20 {
+                            to_spot.normalize() * (to_spot.length() / 0.75).clamp(0.50, 1.0)
+                        } else {
+                            Vec3::ZERO
+                        };
+                        intent.look_dir = Vec3::new(
+                            rusher.world_pos.x - pos.x,
+                            0.0,
+                            rusher.world_pos.z - pos.z,
+                        )
+                        .normalize_or_zero();
+                    }
                 } else {
-                    let to_anchor = Vec3::new(anchor_x - pos.x, 0.0, anchor_z - pos.z);
-                    intent.move_dir = if to_anchor.length() > 0.3 {
-                        to_anchor.normalize() * 0.7
+                    let to_anchor = Vec3::new(anchor.x - pos.x, 0.0, anchor.z - pos.z);
+                    intent.move_dir = if to_anchor.length() > 0.25 {
+                        to_anchor.normalize() * 0.72
                     } else {
                         Vec3::ZERO
                     };
@@ -2628,9 +3513,12 @@ fn run_player_ai(
                 let (pdx, pdz) = offense_delta_to_world(possession, push_dir.0, push_dir.1);
                 let world_push = Vec3::new(pdx, 0.0, pdz).normalize_or_zero();
 
-                // Pick the best unblocked defender in our lane (or climb to the 2nd-level LB if
-                // a teammate OL is already sealing the closest DL — this opens real rushing holes!).
+                // Real NFL Zone/Gap Run Blocking with Combo Double-Team -> 2nd-Level LB Climb!
+                // - Covered OL fires low into playside shoulder of their DL to wash them out.
+                // - Uncovered OL chips/combos on an adjacent DT for ~0.48s to generate double-team
+                //   displacement, then peels off to climb onto the 2nd-level Linebacker!
                 let search_anchor = pos + world_push * 2.2;
+                let combo_window = elapsed < 0.72;
                 let target_def = snaps
                     .iter()
                     .filter(|s| s.team != p.team && !s.knocked_down)
@@ -2642,25 +3530,49 @@ fn run_player_ai(
                                     && tm.entity != entity
                                     && !tm.knocked_down
                                     && tm.pos.is_offensive_line()
-                                    && tm.world_pos.distance(d.world_pos) < 1.35
+                                    && tm.world_pos.distance(d.world_pos) < 1.38
                             });
-                            base_d + if teammate_already_on { 5.2 } else { 0.0 }
+                            let is_lb = matches!(d.pos, Position::Ilb | Position::Olb);
+                            // During initial combo_window, allow brief double-team on close DT;
+                            // after 0.48s, strongly prioritize climbing to unblocked 2nd-level LB!
+                            let blocked_pen = if teammate_already_on {
+                                if combo_window && d.world_pos.distance(pos) < 1.85 {
+                                    0.85
+                                } else {
+                                    5.8
+                                }
+                            } else {
+                                0.0
+                            };
+                            let lb_climb_bonus = if !combo_window && is_lb && !teammate_already_on {
+                                -1.35
+                            } else {
+                                0.0
+                            };
+                            base_d + blocked_pen + lb_climb_bonus
                         };
                         score(a).total_cmp(&score(b))
                     });
 
-                if let Some(def) = target_def.filter(|d| d.world_pos.distance(pos) < 11.0) {
+                if let Some(def) = target_def.filter(|d| d.world_pos.distance(pos) < 11.5) {
                     let to_def = Vec3::new(def.world_pos.x - pos.x, 0.0, def.world_pos.z - pos.z);
                     let d = to_def.length();
-                    // Drive THROUGH the defender along `world_push` to wash them out of the lane!
-                    intent.move_dir = if d < 1.55 {
-                        (to_def.normalize_or_zero() * 0.45 + world_push * 0.75).normalize_or_zero()
+                    // Aim for the defender's playside shoulder so we SEAL/TURN them out of the lane!
+                    let lateral_reach = push_dir.0.abs() > 0.50;
+                    let aim_target = if lateral_reach && d > 1.15 {
+                        def.world_pos + world_push * 0.55
                     } else {
-                        (to_def.normalize_or_zero() * 0.75 + world_push * 0.35).normalize_or_zero()
+                        def.world_pos
+                    };
+                    let to_aim = Vec3::new(aim_target.x - pos.x, 0.0, aim_target.z - pos.z);
+                    intent.move_dir = if d < 1.55 {
+                        (to_def.normalize_or_zero() * 0.42 + world_push * 0.78).normalize_or_zero()
+                    } else {
+                        (to_aim.normalize_or_zero() * 0.78 + world_push * 0.30).normalize_or_zero()
                     };
                     intent.look_dir = to_def.normalize_or_zero();
-                    intent.sprint = d > 1.3;
-                    if d < 1.25 && p.action_cooldown <= 0.0 && elapsed < 1.6 {
+                    intent.sprint = d > 1.25;
+                    if d < 1.25 && p.action_cooldown <= 0.0 && elapsed < 1.65 {
                         intent.action_shove_or_tackle = true;
                     }
                 } else {
@@ -2749,7 +3661,12 @@ fn run_player_ai(
 
             PlayAssignment::BallCarrierRun { waypoints_yards } => {
                 if let Some(qb) = qb_snap.filter(|q| carrier_entity == Some(q.entity)) {
-                    let mesh = qb.world_pos + Vec3::new(0.0, 0.0, drive_z * 0.8);
+                    let first_wp_world = waypoints_yards.first().map(|&(rx, rf)| {
+                        let (wx, wz) = offense_local_to_world(los_yd, possession, rx, rf);
+                        Vec2::new(wx, wz)
+                    });
+                    let (_, mesh) =
+                        compute_run_handoff_mesh(qb.world_pos, pos, first_wp_world, drive_z);
                     let to_mesh = Vec3::new(mesh.x - pos.x, 0.0, mesh.z - pos.z);
                     intent.move_dir = to_mesh.normalize_or_zero();
                     intent.look_dir = intent.move_dir;
@@ -2771,16 +3688,49 @@ fn run_player_ai(
                 }
             }
 
-            PlayAssignment::QbDropback { .. } => {
-                intent.move_dir = Vec3::ZERO;
+            PlayAssignment::QbDropback {
+                is_run_handoff,
+                handoff_slot,
+                ..
+            } => {
+                // Post-handoff / post-throw QB clear-out: NEVER freeze like a pillar in the RB's lane!
+                let mut clear_dir = Vec3::ZERO;
+                if let Some(c) = carrier_snap.filter(|c| c.team == p.team && c.entity != entity) {
+                    let from_c = Vec3::new(pos.x - c.world_pos.x, 0.0, pos.z - c.world_pos.z);
+                    let dist = from_c.length();
+                    if dist < 2.6 {
+                        let c_vel_h = Vec3::new(c.vel.x, 0.0, c.vel.z);
+                        let c_dir = if c_vel_h.length_squared() > 0.25 {
+                            c_vel_h.normalize()
+                        } else {
+                            Vec3::new(0.0, 0.0, drive_z)
+                        };
+                        let right = Vec3::new(-c_dir.z, 0.0, c_dir.x);
+                        let side = if from_c.dot(right) >= 0.0 { 1.0 } else { -1.0 };
+                        clear_dir = (right * side * 0.85 - c_dir * 0.55).normalize_or_zero();
+                    } else if is_run_handoff && elapsed < 1.85 {
+                        // Authentic opposite-side bootleg fake to vacate the backfield cleanly
+                        let rb_wp = handoff_slot.and_then(|slot| {
+                            snaps
+                                .iter()
+                                .find(|s| s.team == possession && s.slot == slot)
+                                .and_then(|s| s.first_run_wp_world)
+                        });
+                        let (lane_sign, _) =
+                            compute_run_handoff_mesh(pos, c.world_pos, rb_wp, drive_z);
+                        clear_dir = Vec3::new(-lane_sign * 0.88, 0.0, -drive_z * 0.48)
+                            .normalize_or_zero();
+                    }
+                }
+                intent.move_dir = clear_dir;
                 intent.look_dir =
                     Vec3::new(ball_pos.x - pos.x, 0.0, ball_pos.z - pos.z).normalize_or_zero();
             }
 
             PlayAssignment::PassRush { lane_offset_yards } => {
-                if qb_has_thrown {
-                    // QB has already released the ball (forward pass, lateral, or handoff):
-                    // immediately abort the QB rush so DL/edge rushers never hit him late!
+                if qb_has_thrown || kick_in_flight {
+                    // QB has released the pass OR the FG/Punt has already been kicked:
+                    // immediately abort the rush so defenders don't smash the QB/Kicker/Holder late!
                     // Pursue a live non-QB carrier if one exists, otherwise trail the thrown ball.
                     intent.low_pad_stance = false;
                     intent.action_shove_or_tackle = false;
@@ -2808,19 +3758,49 @@ fn run_player_ai(
                             Vec3::new(wx, 0.0, wz)
                         });
 
-                    // Edge Rushers (DE / OLB) run an authentic WIDE SPEED-RUSH ARC around the OT's
-                    // outside shoulder before bending hard back inside at the QB!
+                    // Authentic NFL Rush Lanes:
+                    // - Edge Rushers (DE / OLB): wide SPEED-RUSH HOOP ARC around OT's outside shoulder
+                    //   (or inside counter lane if `CounterSpin`!), forcing OT to kick-slide deep!
+                    // - Interior Tackles (DT / NT): attack HALF-MAN GAP SHOULDER (`A/B-gap`) rather
+                    //   than blindly running dead-center into the Guard's chest!
                     let is_edge = matches!(p.position, Position::De | Position::Olb)
                         || lane_offset_yards.abs() >= 2.2;
-                    let target_pos = if is_edge && elapsed < 1.35 && p.shed_timer <= 0.0 {
+                    let rb_is_live_carrier = carrier_snap
+                        .is_some_and(|c| c.team != p.team && c.pos != Position::Qb);
+
+                    let target_pos = if rb_is_live_carrier {
+                        // Immediate run-play recognition: pursue the RB's gap!
+                        qb_or_carrier
+                    } else if is_edge && elapsed < 1.85 && p.shed_timer <= 0.0 {
                         let edge_sign = if lane_offset_yards >= 0.0 { 1.0 } else { -1.0 };
+                        let arc_width = if p.dl_rush_style == DlRushStyle::PowerBull {
+                            1.15
+                        } else {
+                            2.25
+                        };
                         let (ax, az) = offense_local_to_world(
                             los_yd,
                             possession,
-                            lane_offset_yards + edge_sign * 2.1,
-                            -3.8,
+                            lane_offset_yards + edge_sign * arc_width,
+                            -4.2,
                         );
                         Vec3::new(ax, 0.0, az)
+                    } else if !is_edge && elapsed < 1.15 && p.shed_timer <= 0.0 {
+                        // Interior half-man gap attack (shoot A/B gap shoulder, not center mass!)
+                        let gap_nudge = if p.dl_rush_style == DlRushStyle::PowerBull {
+                            0.0
+                        } else if lane_offset_yards >= 0.0 {
+                            0.55
+                        } else {
+                            -0.55
+                        };
+                        let (gx, gz) = offense_local_to_world(
+                            los_yd,
+                            possession,
+                            lane_offset_yards + gap_nudge,
+                            -3.2,
+                        );
+                        Vec3::new(gx, 0.0, gz)
                     } else {
                         qb_or_carrier
                     };
@@ -2835,7 +3815,7 @@ fn run_player_ai(
                     .normalize_or_zero();
                     intent.sprint = true;
 
-                    if p.is_engaged_blocking && p.action_cooldown <= 0.0 && elapsed > 0.65 {
+                    if p.is_engaged_blocking && p.action_cooldown <= 0.0 && elapsed > 1.15 {
                         intent.action_shove_or_tackle = true;
                     }
                 }
@@ -2926,10 +3906,10 @@ fn run_player_ai(
                 let dest = if let Some(carrier) = carrier_snap {
                     let carrier_yd = z_to_offense_yard(carrier.world_pos.z, possession);
                     let rb_run_triggered =
-                        elapsed > 0.95 && carrier.pos != Position::Qb && carrier_yd > los_yd - 3.5;
-                    // Delayed QB blitz / contain if QB holds ball > 3.1s OR scrambles outside tackle box!
+                        elapsed > 1.15 && carrier.pos != Position::Qb && carrier_yd > los_yd - 3.5;
+                    // Delayed QB blitz / contain if QB holds ball > 3.6s OR scrambles outside tackle box!
                     let qb_blitz_triggered = carrier.pos == Position::Qb
-                        && (elapsed > 3.1 || carrier.world_pos.x.abs() > 4.8);
+                        && (elapsed > 3.6 || carrier.world_pos.x.abs() > 4.8);
                     if rb_run_triggered || qb_blitz_triggered {
                         carrier.world_pos
                     } else {
@@ -3168,6 +4148,93 @@ fn draw_huddle_spot_marker(
     }
 }
 
+/// Enriches a sack headline with the defender who brought down the QB (e.g. `SACKED BY #97 M. VANCE! (-7 YDS)`).
+fn format_sack_headline(
+    headline: String,
+    outcome: PlayOutcome,
+    tackler: Option<&StatPlayerRef>,
+) -> String {
+    if !matches!(outcome, PlayOutcome::SackedAt { .. }) {
+        return headline;
+    }
+    let Some(t) = tackler else {
+        return headline;
+    };
+    let who = format!("#{} {}", t.jersey, t.name.to_uppercase());
+    if headline.starts_with("SACKED IN THE END ZONE") {
+        headline.replacen(
+            "SACKED IN THE END ZONE",
+            &format!("SACKED IN THE END ZONE BY {who}"),
+            1,
+        )
+    } else if headline.starts_with("SACKED!") {
+        headline.replacen("SACKED!", &format!("SACKED BY {who}!"), 1)
+    } else if headline.contains("(SACKED)") {
+        headline.replacen("(SACKED)", &format!("(SACKED BY {who})"), 1)
+    } else {
+        headline
+    }
+}
+
+/// Computes the lateral world-X side (`+1.0` or `-1.0`) the RB will pass the QB on during a run
+/// handoff, plus the clean pre-handoff mesh target point that avoids head-on QB/RB collisions.
+fn compute_run_handoff_mesh(
+    qb_pos: Vec3,
+    rb_pos: Vec3,
+    first_wp_world: Option<Vec2>,
+    drive_z: f32,
+) -> (f32, Vec3) {
+    let lane_sign = if let Some(wp) = first_wp_world {
+        let dx_wp = wp.x - qb_pos.x;
+        if dx_wp.abs() > 0.10 {
+            dx_wp.signum()
+        } else {
+            let dx_rb = rb_pos.x - qb_pos.x;
+            if dx_rb.abs() > 0.15 {
+                dx_rb.signum()
+            } else {
+                1.0
+            }
+        }
+    } else {
+        let dx_rb = rb_pos.x - qb_pos.x;
+        if dx_rb.abs() > 0.15 {
+            dx_rb.signum()
+        } else {
+            1.0
+        }
+    };
+
+    let rb_fwd_rel_qb = (rb_pos.z - qb_pos.z) * drive_z;
+    let rb_side_rel_qb = (rb_pos.x - qb_pos.x) * lane_sign;
+
+    // 1. Jet sweep / motion runner already well in front of QB: cross cleanly in front of QB's face.
+    // 2. Shotgun opposite-side RB (e.g. Inside Zone) still behind/level with QB: step forward past
+    //    the QB's near hip FIRST (avoiding a diagonal straight through the QB's torso) before crossing.
+    // 3. Under-center / I-Form / Pistol / same-side shotgun: pass cleanly BESIDE the QB's hip on
+    //    `lane_sign` with 1.20 m lateral clearance.
+    let mesh = if rb_fwd_rel_qb > 0.45 {
+        Vec3::new(
+            qb_pos.x + lane_sign * 0.65,
+            0.0,
+            qb_pos.z + drive_z * 1.15,
+        )
+    } else if rb_fwd_rel_qb > -1.35 && rb_side_rel_qb < -0.55 {
+        Vec3::new(
+            qb_pos.x - lane_sign * 0.95,
+            0.0,
+            qb_pos.z + drive_z * 1.15,
+        )
+    } else {
+        Vec3::new(
+            qb_pos.x + lane_sign * 1.20,
+            0.0,
+            qb_pos.z + drive_z * 0.45,
+        )
+    };
+    (lane_sign, mesh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3311,6 +4378,88 @@ mod tests {
                 assert_eq!(def_poses.len(), 11);
                 for &(pos, _) in &def_poses {
                     assert!(!is_out_of_bounds(pos.x, pos.z));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn run_handoff_mesh_clears_qb_capsule_on_every_run_play() {
+        let lib = PlaybookLibrary::load_or_embedded();
+        let los_yd = 35.0;
+        let run_plays: Vec<_> = lib
+            .scrimmage_offense()
+            .into_iter()
+            .filter(|p| p.category == PlayCategory::Run)
+            .collect();
+        assert!(!run_plays.is_empty());
+
+        for base_play in run_plays {
+            for flipped in [false, true] {
+                let play = if flipped {
+                    base_play.flipped()
+                } else {
+                    base_play.clone()
+                };
+                for poss in [TeamSide::Home, TeamSide::Away] {
+                    let drive_z = drive_direction(poss);
+                    let qb_slot = play
+                        .formation
+                        .slots
+                        .iter()
+                        .find(|s| s.position == Position::Qb)
+                        .unwrap();
+                    let PlayAssignment::QbDropback {
+                        is_run_handoff: true,
+                        handoff_slot: Some(rb_idx),
+                        ..
+                    } = qb_slot.assignment
+                    else {
+                        continue;
+                    };
+                    let rb_slot = &play.formation.slots[rb_idx];
+                    let (qbx, qbz) = offense_local_to_world(
+                        los_yd,
+                        poss,
+                        qb_slot.offset_yards.0,
+                        qb_slot.offset_yards.1,
+                    );
+                    let (rbx, rbz) = offense_local_to_world(
+                        los_yd,
+                        poss,
+                        rb_slot.offset_yards.0,
+                        rb_slot.offset_yards.1,
+                    );
+                    let qb_pos = Vec3::new(qbx, 0.0, qbz);
+                    let rb_pos = Vec3::new(rbx, 0.0, rbz);
+                    let first_wp = match &rb_slot.assignment {
+                        PlayAssignment::BallCarrierRun { waypoints_yards } => {
+                            waypoints_yards.first().map(|&(rx, rf)| {
+                                let (wx, wz) = offense_local_to_world(los_yd, poss, rx, rf);
+                                Vec2::new(wx, wz)
+                            })
+                        }
+                        _ => None,
+                    };
+
+                    let (lane_sign, mesh) =
+                        compute_run_handoff_mesh(qb_pos, rb_pos, first_wp, drive_z);
+
+                    // Closest distance from QB center to the RB -> mesh segment must clear both capsules!
+                    let seg = Vec2::new(mesh.x - rb_pos.x, mesh.z - rb_pos.z);
+                    let to_qb = Vec2::new(qb_pos.x - rb_pos.x, qb_pos.z - rb_pos.z);
+                    let t = if seg.length_squared() > 1e-4 {
+                        (to_qb.dot(seg) / seg.length_squared()).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let closest = Vec2::new(rb_pos.x, rb_pos.z) + seg * t;
+                    let clearance = closest.distance(Vec2::new(qb_pos.x, qb_pos.z));
+                    assert!(
+                        clearance >= 0.72,
+                        "Play '{}' (flipped={flipped}, poss={poss:?}) RB->mesh path clips QB (clearance={clearance:.2}m, lane_sign={lane_sign})",
+                        play.id
+                    );
                 }
             }
         }

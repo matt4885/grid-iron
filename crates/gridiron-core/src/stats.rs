@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 /// Team-level box-score totals and quarter-by-quarter scoring for halftime/postgame screens.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TeamMatchStats {
-    pub points_by_quarter: [u32; 4],
+    /// Quarter-by-quarter points: indices `0..=3` are Q1–Q4, index `4` is Overtime total.
+    pub points_by_quarter: [u32; 5],
     pub first_downs: u32,
     pub total_yards: i32,
     pub passing_yards: i32,
@@ -38,10 +39,16 @@ pub struct PlayerBoxStats {
     pub rush_att: u32,
     pub rush_yards: i32,
     pub rush_tds: u32,
+    #[serde(default)]
+    pub long_rush: i32,
     pub receptions: u32,
     pub rec_yards: i32,
     pub rec_tds: u32,
+    #[serde(default)]
+    pub long_rec: i32,
     pub tackles: u32,
+    #[serde(default)]
+    pub solo_tackles: u32,
     pub sacks: u32,
     pub def_ints: u32,
     pub forced_fumbles: u32,
@@ -68,10 +75,13 @@ impl PlayerBoxStats {
             rush_att: 0,
             rush_yards: 0,
             rush_tds: 0,
+            long_rush: 0,
             receptions: 0,
             rec_yards: 0,
             rec_tds: 0,
+            long_rec: 0,
             tackles: 0,
+            solo_tackles: 0,
             sacks: 0,
             def_ints: 0,
             forced_fumbles: 0,
@@ -166,6 +176,11 @@ impl MatchStats {
         (side_id, name.to_string())
     }
 
+    pub fn player(&self, team: TeamSide, name: &str) -> Option<&PlayerBoxStats> {
+        let key = Self::key(team, name);
+        self.players.get(&key)
+    }
+
     pub fn player_mut(
         &mut self,
         team: TeamSide,
@@ -187,7 +202,7 @@ impl MatchStats {
         if pts == 0 {
             return;
         }
-        let q_idx = (quarter.saturating_sub(1) as usize).min(3);
+        let q_idx = (quarter.saturating_sub(1) as usize).min(4);
         self.team_mut(team).points_by_quarter[q_idx] += pts;
     }
 
@@ -231,6 +246,9 @@ impl MatchStats {
                 let wr = self.player_mut(team, rname, rjer, rpos);
                 wr.receptions += 1;
                 wr.rec_yards += yards;
+                if wr.receptions == 1 || yards > wr.long_rec {
+                    wr.long_rec = yards;
+                }
                 if touchdown {
                     wr.rec_tds += 1;
                 }
@@ -253,20 +271,41 @@ impl MatchStats {
         let rb = self.player_mut(team, rusher.0, rusher.1, rusher.2);
         rb.rush_att += 1;
         rb.rush_yards += yards;
+        if rb.rush_att == 1 || yards > rb.long_rush {
+            rb.long_rush = yards;
+        }
         if touchdown {
             rb.rush_tds += 1;
         }
     }
 
     pub fn record_tackle(&mut self, team: TeamSide, defender: (&str, u8, Position), is_sack: bool) {
+        self.record_tackle_detailed(team, defender, true, is_sack);
+    }
+
+    pub fn record_tackle_detailed(
+        &mut self,
+        team: TeamSide,
+        defender: (&str, u8, Position),
+        is_solo: bool,
+        is_sack: bool,
+    ) {
         if is_sack {
             self.team_mut(team).sacks_recorded += 1;
         }
         let d = self.player_mut(team, defender.0, defender.1, defender.2);
         d.tackles += 1;
+        if is_solo {
+            d.solo_tackles += 1;
+        }
         if is_sack {
             d.sacks += 1;
         }
+    }
+
+    pub fn record_forced_fumble(&mut self, team: TeamSide, defender: (&str, u8, Position)) {
+        let d = self.player_mut(team, defender.0, defender.1, defender.2);
+        d.forced_fumbles += 1;
     }
 
     pub fn record_defensive_interception(
@@ -396,11 +435,23 @@ mod tests {
         stats.record_points(TeamSide::Home, 1, 7);
         stats.record_rush_play(TeamSide::Away, ("Reggie Pierre", 26, Position::Rb), 18, false);
         stats.record_tackle(TeamSide::Home, ("Titus Boone", 91, Position::De), true);
+        stats.record_tackle_detailed(TeamSide::Home, ("Titus Boone", 91, Position::De), false, false);
 
-        assert_eq!(stats.home.points_by_quarter, [7, 0, 0, 0]);
+        assert_eq!(stats.home.points_by_quarter, [7, 0, 0, 0, 0]);
         assert_eq!(stats.home.passing_yards, 42);
         assert_eq!(stats.away.rushing_yards, 18);
         assert_eq!(stats.home.sacks_recorded, 1);
+
+        let de = stats.player(TeamSide::Home, "Titus Boone").unwrap();
+        assert_eq!(de.tackles, 2);
+        assert_eq!(de.solo_tackles, 1);
+        assert_eq!(de.sacks, 1);
+
+        let wr = stats.player(TeamSide::Home, "Jalen Mercer").unwrap();
+        assert_eq!(wr.long_rec, 42);
+
+        let rb = stats.player(TeamSide::Away, "Reggie Pierre").unwrap();
+        assert_eq!(rb.long_rush, 18);
 
         let mvp = stats.top_mvp(Some(TeamSide::Home)).unwrap();
         assert_eq!(mvp.name, "Jalen Mercer");

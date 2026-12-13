@@ -636,16 +636,26 @@ pub fn format_broadcast_clock(quarter_secs: f32) -> String {
     }
 }
 
-/// Compact broadcast quarter label (`Q1`..`Q4`, `HALFTIME`, or `FINAL`).
+/// Compact broadcast quarter label (`Q1`..`Q4`, `OT`, `2OT`, `HALFTIME`, `FINAL`, or `FINAL/OT`).
 pub fn format_quarter_badge(rules: &GameRulesState) -> &'static str {
     match rules.snap_kind {
         SnapKind::Halftime => "HALFTIME",
-        SnapKind::GameOver => "FINAL",
+        SnapKind::GameOver => {
+            if rules.clock.quarter >= 5 {
+                "FINAL/OT"
+            } else {
+                "FINAL"
+            }
+        }
         _ => match rules.clock.quarter {
             1 => "Q1",
             2 => "Q2",
             3 => "Q3",
-            _ => "Q4",
+            4 => "Q4",
+            5 => "OT",
+            6 => "2OT",
+            7 => "3OT",
+            _ => "OT+",
         },
     }
 }
@@ -723,7 +733,7 @@ pub fn update_scorebug_teams(
         (Without<TeamScoreWell>, Without<TeamStripeCap>),
     >,
 ) {
-    if *phase.get() == PlayPhase::MatchSetup {
+    if matches!(*phase.get(), PlayPhase::MatchSetup | PlayPhase::SeasonHub) {
         anim.initialized = false;
         anim.home_flash_timer = 0.0;
         anim.away_flash_timer = 0.0;
@@ -918,7 +928,7 @@ pub fn update_scorebug_clock(
     >,
 ) {
     let cur_phase = *phase.get();
-    if cur_phase == PlayPhase::MatchSetup {
+    if matches!(cur_phase, PlayPhase::MatchSetup | PlayPhase::SeasonHub) {
         return;
     }
 
@@ -947,7 +957,7 @@ pub fn update_scorebug_clock(
             **q_text = badge.to_string();
         }
         q_color.0 = if is_halftime_or_final
-            || rules.clock.quarter == 4
+            || rules.clock.quarter >= 4
             || rules
                 .clock
                 .is_late_half_stop_window(rules.config.length.quarter_secs())
@@ -1080,7 +1090,7 @@ pub fn update_scorebug_situation(
         ),
     >,
 ) {
-    if *phase.get() == PlayPhase::MatchSetup {
+    if matches!(*phase.get(), PlayPhase::MatchSetup | PlayPhase::SeasonHub) {
         return;
     }
 
@@ -1251,6 +1261,15 @@ mod tests {
 
         rules.home_score = 24;
         assert_eq!(format_situation_label(&rules), "TIE GAME");
+
+        // Overtime badge formatting
+        rules.snap_kind = SnapKind::Scrimmage;
+        rules.clock.quarter = 5;
+        assert_eq!(format_quarter_badge(&rules), "OT");
+        rules.clock.quarter = 6;
+        assert_eq!(format_quarter_badge(&rules), "2OT");
+        rules.snap_kind = SnapKind::GameOver;
+        assert_eq!(format_quarter_badge(&rules), "FINAL/OT");
     }
 
     #[test]

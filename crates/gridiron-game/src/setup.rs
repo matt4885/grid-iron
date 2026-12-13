@@ -3,9 +3,11 @@ use gridiron_core::*;
 
 use crate::camera::{CameraMode, CameraRig};
 use crate::field::MatchState;
+use crate::gamepad::GamepadFrameState;
 use crate::kicking::WindState;
 use crate::play::{CpuCoordinatorState, PreferredControlSlot};
 use crate::player::{ControlState, PlayPhase};
+use crate::settings::{GameSettings, SettingsMenuState};
 use crate::weather::WorldWeatherState;
 
 pub struct MatchSetupPlugin;
@@ -71,6 +73,7 @@ pub struct SetupDraft {
     pub opening_kicker: TeamSide,
     pub user_team_mode: UserTeamMode,
     pub auto_switch_to_receiver: bool,
+    pub overtime_mode: OvertimeRuleMode,
 }
 
 impl Default for SetupDraft {
@@ -88,6 +91,7 @@ impl Default for SetupDraft {
             opening_kicker: TeamSide::Home,
             user_team_mode: UserTeamMode::Home,
             auto_switch_to_receiver: false,
+            overtime_mode: OvertimeRuleMode::TiesAllowed,
         }
     }
 }
@@ -107,6 +111,9 @@ enum SetupAction {
     CycleRulebook,
     ToggleKickoff,
     ToggleAutoSwitch,
+    ToggleOvertime,
+    OpenSeasonHub,
+    OpenSettings,
     StartMatch,
 }
 
@@ -273,7 +280,9 @@ fn spawn_action_btn(
                   mut draft: ResMut<SetupDraft>,
                   mut match_state: ResMut<MatchState>,
                   mut weather: ResMut<WorldWeatherState>,
-                  mut start_writer: MessageWriter<StartMatchMessage>| {
+                  mut start_writer: MessageWriter<StartMatchMessage>,
+                  mut next_phase: ResMut<NextState<PlayPhase>>,
+                  mut settings_menu: Option<ResMut<SettingsMenuState>>| {
                 let n = match_state.league.teams.len().max(2);
                 match action {
                     SetupAction::PrevAwayTeam => {
@@ -355,6 +364,17 @@ fn spawn_action_btn(
                     }
                     SetupAction::ToggleAutoSwitch => {
                         draft.auto_switch_to_receiver = !draft.auto_switch_to_receiver;
+                    }
+                    SetupAction::ToggleOvertime => {
+                        draft.overtime_mode = draft.overtime_mode.next();
+                    }
+                    SetupAction::OpenSeasonHub => {
+                        next_phase.set(PlayPhase::SeasonHub);
+                    }
+                    SetupAction::OpenSettings => {
+                        if let Some(ref mut sm) = settings_menu {
+                            sm.open = true;
+                        }
                     }
                     SetupAction::StartMatch => {
                         start_writer.write(StartMatchMessage);
@@ -671,26 +691,51 @@ fn spawn_setup_ui(mut commands: Commands) {
             },
             BackgroundColor(Color::srgb(0.08, 0.12, 0.21)),
             BorderColor::all(Color::srgb(0.97, 0.79, 0.19)),
-            children![
-                (
-                    Text::new("GRID-IRON  //  PGFL GAMEDAY"),
-                    TextFont {
-                        font_size: FontSize::Px(24.0),
-                        ..default()
-                    },
-                    TextColor(Color::srgb(0.99, 0.83, 0.22)),
-                ),
-                (
-                    Text::new("11v11 EXHIBITION  •  PREGAME SHOWCASE"),
-                    TextFont {
-                        font_size: FontSize::Px(13.0),
-                        ..default()
-                    },
-                    TextColor(Color::srgb(0.78, 0.86, 0.96)),
-                ),
-            ],
         ))
         .id();
+    let banner_title = commands
+        .spawn((
+            Text::new("GRID-IRON  //  PGFL GAMEDAY"),
+            TextFont {
+                font_size: FontSize::Px(24.0),
+                ..default()
+            },
+            TextColor(Color::srgb(0.99, 0.83, 0.22)),
+        ))
+        .id();
+    let banner_right = commands
+        .spawn(Node {
+            align_items: AlignItems::Center,
+            column_gap: px(12.0),
+            ..default()
+        })
+        .id();
+    let banner_sub = commands
+        .spawn((
+            Text::new("11v11 EXHIBITION"),
+            TextFont {
+                font_size: FontSize::Px(13.0),
+                ..default()
+            },
+            TextColor(Color::srgb(0.78, 0.86, 0.96)),
+        ))
+        .id();
+    let settings_btn = spawn_action_btn(
+        &mut commands,
+        "[F10] SETTINGS",
+        SetupAction::OpenSettings,
+        Color::srgb(0.16, 0.24, 0.38),
+        Color::srgb(0.24, 0.36, 0.56),
+        12.5,
+        12.0,
+        6.0,
+    );
+    commands
+        .entity(banner_right)
+        .add_children(&[banner_sub, settings_btn]);
+    commands
+        .entity(banner)
+        .add_children(&[banner_title, banner_right]);
     commands.entity(frame).add_child(banner);
 
     // Two-column Away VS Home Matchup Showcase
@@ -826,6 +871,7 @@ fn spawn_setup_ui(mut commands: Commands) {
         ("[R] FLAGS", SetupAction::CycleRulebook),
         ("[K] KICKOFF", SetupAction::ToggleKickoff),
         ("[L] SWITCH", SetupAction::ToggleAutoSwitch),
+        ("[O] OT RULES", SetupAction::ToggleOvertime),
     ];
     for (lbl, act) in toggle_specs {
         let btn = spawn_action_btn(
@@ -841,29 +887,58 @@ fn spawn_setup_ui(mut commands: Commands) {
         commands.entity(toggles_row).add_child(btn);
     }
 
-    // Big Arcade KICK OFF Button
+    // Bottom CTA Row: Exhibition Kick Off + PGFL Season Mode!
+    let cta_row = commands
+        .spawn(Node {
+            width: percent(100.0),
+            column_gap: px(12.0),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            ..default()
+        })
+        .id();
     let kickoff_btn = spawn_action_btn(
         &mut commands,
-        "[ENTER / SPACE]  KICK OFF!",
+        "[ENTER / SPACE]  KICK OFF EXHIBITION!",
         SetupAction::StartMatch,
         Color::srgb(0.13, 0.54, 0.25),
         Color::srgb(0.19, 0.70, 0.34),
-        18.0,
+        17.0,
         24.0,
-        12.0,
+        11.0,
     );
-    commands.entity(frame).add_child(kickoff_btn);
+    let season_btn = spawn_action_btn(
+        &mut commands,
+        "[F]  PGFL SEASON & PLAYOFFS",
+        SetupAction::OpenSeasonHub,
+        Color::srgb(0.76, 0.58, 0.10),
+        Color::srgb(0.92, 0.72, 0.16),
+        16.0,
+        20.0,
+        11.0,
+    );
+    commands.entity(cta_row).add_children(&[kickoff_btn, season_btn]);
+    commands.entity(frame).add_child(cta_row);
 }
 
 fn handle_setup_keyboard(
     keys: Res<ButtonInput<KeyCode>>,
+    gp: Res<GamepadFrameState>,
+    settings_menu: Option<Res<SettingsMenuState>>,
     mut draft: ResMut<SetupDraft>,
     mut match_state: ResMut<MatchState>,
     mut weather: ResMut<WorldWeatherState>,
     mut start_writer: MessageWriter<StartMatchMessage>,
+    mut next_phase: ResMut<NextState<PlayPhase>>,
 ) {
+    if settings_menu
+        .as_deref()
+        .is_some_and(|m| m.blocks_underlying_input())
+    {
+        return;
+    }
     let n = match_state.league.teams.len().max(2);
-    if keys.just_pressed(KeyCode::KeyH) {
+    if keys.just_pressed(KeyCode::KeyH) || gp.rb_just_pressed {
         draft.home_team_idx = cycle_idx_skip(draft.home_team_idx, 1, n, draft.away_team_idx);
         match_state.set_teams(draft.home_team_idx, draft.away_team_idx);
         draft.stadium_idx = stadium_index_by_id(&match_state.home_team().home_stadium_id);
@@ -883,7 +958,7 @@ fn handle_setup_keyboard(
             &mut weather,
         );
     }
-    if keys.just_pressed(KeyCode::KeyA) {
+    if keys.just_pressed(KeyCode::KeyA) || gp.lb_just_pressed {
         draft.away_team_idx = cycle_idx_skip(draft.away_team_idx, 1, n, draft.home_team_idx);
         match_state.set_teams(draft.home_team_idx, draft.away_team_idx);
     }
@@ -916,13 +991,24 @@ fn handle_setup_keyboard(
     if keys.just_pressed(KeyCode::KeyK) {
         draft.opening_kicker = draft.opening_kicker.opponent();
     }
-    if keys.just_pressed(KeyCode::KeyM) {
+    if keys.just_pressed(KeyCode::KeyM) || gp.west_just_pressed {
         draft.user_team_mode = draft.user_team_mode.next();
     }
     if keys.just_pressed(KeyCode::KeyL) {
         draft.auto_switch_to_receiver = !draft.auto_switch_to_receiver;
     }
-    if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space) {
+    if keys.just_pressed(KeyCode::KeyO) {
+        draft.overtime_mode = draft.overtime_mode.next();
+    }
+    if keys.just_pressed(KeyCode::KeyF) || gp.north_just_pressed {
+        next_phase.set(PlayPhase::SeasonHub);
+        return;
+    }
+    if keys.just_pressed(KeyCode::Enter)
+        || keys.just_pressed(KeyCode::Space)
+        || gp.south_just_pressed
+        || gp.start_just_pressed
+    {
         start_writer.write(StartMatchMessage);
     }
 }
@@ -930,6 +1016,7 @@ fn handle_setup_keyboard(
 fn handle_start_match(
     mut reader: MessageReader<StartMatchMessage>,
     draft: Res<SetupDraft>,
+    settings: Option<Res<GameSettings>>,
     mut match_state: ResMut<MatchState>,
     mut wind_state: ResMut<WindState>,
     mut weather: ResMut<WorldWeatherState>,
@@ -955,6 +1042,7 @@ fn handle_start_match(
         },
         opening_kicker: draft.opening_kicker,
         timeouts_per_half: 3,
+        overtime_mode: draft.overtime_mode,
     };
     wind_state.set_from_preset(cfg.wind);
     weather.apply_match_config(&cfg);
@@ -969,7 +1057,9 @@ fn handle_start_match(
     rig.mode = if draft.user_team_mode == UserTeamMode::CoachWatch {
         CameraMode::CoachCam
     } else {
-        CameraMode::ThirdPerson
+        settings
+            .as_deref()
+            .map_or(CameraMode::ThirdPerson, |s| s.default_camera.to_camera_mode())
     };
     rig.initialized = false;
     next_phase.set(PlayPhase::PreSnap);
@@ -1176,7 +1266,7 @@ fn update_setup_ui_cards(
             )
         };
         **txt = format!(
-            "VENUE: {} ({})\n{}  |  {}  |  FLAGS: {}  |  KICKOFF: {}  |  {}",
+            "VENUE: {} ({})\n{}  |  {}  |  FLAGS: {}  |  KICKOFF: {}  |  {}  |  {}",
             stadium.name.to_uppercase(),
             stadium.subtitle,
             draft.length.label(),
@@ -1184,6 +1274,7 @@ fn update_setup_ui_cards(
             draft.officiating_mode.label(),
             kick_abbr,
             sw_lbl,
+            draft.overtime_mode.label(),
         );
     }
 }

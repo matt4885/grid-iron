@@ -18,6 +18,7 @@ use crate::kicking::KickBallMessage;
 use crate::officiating::PenaltyFlagThrownMessage;
 use crate::player::PlayPhase;
 use crate::player::ragdoll::ActivateRagdollMessage;
+use crate::settings::GameSettings;
 use crate::weather::{LightningFlashMessage, WorldWeatherState};
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -73,6 +74,9 @@ struct ActiveVoice {
 struct MixerState {
     muted: bool,
     master_vol: f32,
+    crowd_vol: f32,
+    sfx_vol: f32,
+    weather_vol: f32,
     // Target & smoothed ambience gains (800 ms ramps like mmorpg AmbienceController)
     crowd_target: f32,
     crowd_gain: f32,
@@ -105,6 +109,9 @@ impl Default for MixerState {
         Self {
             muted: false,
             master_vol: 0.72,
+            crowd_vol: 1.0,
+            sfx_vol: 1.0,
+            weather_vol: 1.0,
             crowd_target: 0.22,
             crowd_gain: 0.0,
             crowd_excitement_target: 0.15,
@@ -184,7 +191,7 @@ impl MixerState {
             let mut r = 0.0_f32;
 
             // 1. Stadium Crowd Bed (warm band-passed murmur that swells on excitement!)
-            if self.crowd_gain > 0.001 {
+            if self.crowd_gain > 0.001 && self.crowd_vol > 0.001 {
                 let cutoff = 0.045 + self.crowd_excitement * 0.085;
                 self.crowd_lp_l += (nl - self.crowd_lp_l) * cutoff;
                 self.crowd_lp_r += (nr - self.crowd_lp_r) * cutoff;
@@ -192,30 +199,30 @@ impl MixerState {
                 self.crowd_hp_r += (self.crowd_lp_r - self.crowd_hp_r) * 0.008;
                 let cl = self.crowd_lp_l - self.crowd_hp_l;
                 let cr = self.crowd_lp_r - self.crowd_hp_r;
-                let g = self.crowd_gain * (0.45 + self.crowd_excitement * 1.15);
+                let g = self.crowd_gain * self.crowd_vol * (0.45 + self.crowd_excitement * 1.15);
                 l += cl * g;
                 r += cr * g;
             }
 
             // 2. Rain Bed (crisp high-mid stereo patter + hiss)
-            if self.rain_gain > 0.001 {
+            if self.rain_gain > 0.001 && self.weather_vol > 0.001 {
                 self.rain_lp_l += (nl - self.rain_lp_l) * 0.24;
                 self.rain_lp_r += (nr - self.rain_lp_r) * 0.24;
                 let rl = nl * 0.35 + self.rain_lp_l * 0.65;
                 let rr = nr * 0.35 + self.rain_lp_r * 0.65;
-                l += rl * self.rain_gain * 0.22;
-                r += rr * self.rain_gain * 0.22;
+                l += rl * self.rain_gain * self.weather_vol * 0.22;
+                r += rr * self.rain_gain * self.weather_vol * 0.22;
             }
 
             // 3. Wind / Storm / Snow Howl Bed
             let eff_wind = self.wind_gain + self.snow_gain * 0.45;
-            if eff_wind > 0.001 {
+            if eff_wind > 0.001 && self.weather_vol > 0.001 {
                 self.wind_lfo_phase = (self.wind_lfo_phase + dt * 0.35) % std::f32::consts::TAU;
                 let lfo = 0.5 + 0.5 * self.wind_lfo_phase.sin();
                 let wc = 0.012 + lfo * 0.028;
                 self.wind_lp_l += (nl - self.wind_lp_l) * wc;
                 self.wind_lp_r += (nr - self.wind_lp_r) * wc;
-                let g = eff_wind * (0.28 + lfo * 0.16);
+                let g = eff_wind * self.weather_vol * (0.28 + lfo * 0.16);
                 l += self.wind_lp_l * g;
                 r += self.wind_lp_r * g;
             }
@@ -286,7 +293,16 @@ impl MixerState {
                     }
                 };
 
-                // Equal-power stereo panning
+                // Equal-power stereo panning with per-bus gain
+                let bus_gain = match v.kind {
+                    SfxKind::Whistle
+                    | SfxKind::KickThump
+                    | SfxKind::ThrowWhoosh
+                    | SfxKind::PadHit { .. } => self.sfx_vol,
+                    SfxKind::Thunder { .. } => self.weather_vol,
+                    SfxKind::CrowdCheer { .. } => self.crowd_vol,
+                };
+                let sample = sample * bus_gain;
                 let angle = (v.pan + 1.0) * std::f32::consts::FRAC_PI_4;
                 l += sample * angle.cos();
                 r += sample * angle.sin();
@@ -308,6 +324,7 @@ pub struct AudioEngine {
     #[allow(dead_code)]
     pub backend: AudioBackendKind,
     pub muted: bool,
+    paused: bool,
     hit_cooldown: f32,
 }
 
@@ -324,6 +341,7 @@ impl AudioEngine {
                 thread: None,
                 backend: AudioBackendKind::Silent,
                 muted: false,
+                paused: false,
                 hit_cooldown: 0.0,
             };
         }
@@ -359,14 +377,77 @@ impl AudioEngine {
             thread,
             backend,
             muted: false,
+            paused: false,
             hit_cooldown: 0.0,
         }
     }
 
-    pub fn toggle_mute(&mut self) {
-        self.muted = !self.muted;
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
         if let Ok(mut m) = self.mixer.lock() {
-            m.muted = self.muted;
+            m.muted = self.muted || self.paused;
+        }
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.set_muted(!self.muted);
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        if let Ok(mut m) = self.mixer.lock() {
+            m.muted = self.muted || self.paused;
+        }
+    }
+
+    pub fn master_volume(&self) -> f32 {
+        self.mixer.lock().map(|m| m.master_vol).unwrap_or(0.75)
+    }
+
+    pub fn set_master_volume(&mut self, vol: f32) {
+        if let Ok(mut m) = self.mixer.lock() {
+            m.master_vol = vol.clamp(0.0, 1.0);
+        }
+    }
+
+    pub fn set_channel_volumes(&mut self, crowd: f32, sfx: f32, weather: f32) {
+        if let Ok(mut m) = self.mixer.lock() {
+            m.crowd_vol = crowd.clamp(0.0, 1.0);
+            m.sfx_vol = sfx.clamp(0.0, 1.0);
+            m.weather_vol = weather.clamp(0.0, 1.0);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn channel_volumes(&self) -> (f32, f32, f32) {
+        self.mixer
+            .lock()
+            .map(|m| (m.crowd_vol, m.sfx_vol, m.weather_vol))
+            .unwrap_or((1.0, 1.0, 1.0))
+    }
+
+    pub fn play_test_whistle(&mut self) {
+        if let Ok(mut m) = self.mixer.lock() {
+            m.push_voice(SfxKind::Whistle, 0.24, 0.0, 0.0);
+        }
+    }
+
+    pub fn play_skill_whoosh(&mut self) {
+        if let Ok(mut m) = self.mixer.lock() {
+            m.push_voice(SfxKind::ThrowWhoosh, 0.24, 0.0, 0.0);
+        }
+    }
+
+    pub fn play_heavy_hit(&mut self, intensity: f32) {
+        if let Ok(mut m) = self.mixer.lock() {
+            m.push_voice(
+                SfxKind::PadHit {
+                    intensity: intensity.clamp(0.6, 1.5),
+                },
+                0.32,
+                0.0,
+                0.0,
+            );
         }
     }
 }
@@ -380,9 +461,16 @@ impl Drop for AudioEngine {
     }
 }
 
-fn handle_audio_hotkeys(keys: Res<ButtonInput<KeyCode>>, mut audio: ResMut<AudioEngine>) {
+fn handle_audio_hotkeys(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut audio: ResMut<AudioEngine>,
+    mut settings: Option<ResMut<GameSettings>>,
+) {
     if keys.just_pressed(KeyCode::F8) {
         audio.toggle_mute();
+        if let Some(ref mut s) = settings {
+            s.muted = audio.muted;
+        }
     }
 }
 
@@ -408,7 +496,7 @@ fn update_audio_ambience_and_events(
 
     // Update continuous stadium crowd & weather ambience targets
     let cur = weather.current;
-    let in_setup = *phase.get() == PlayPhase::MatchSetup;
+    let in_setup = matches!(*phase.get(), PlayPhase::MatchSetup | PlayPhase::SeasonHub);
     m.crowd_target = if in_setup {
         0.10
     } else if *phase.get() == PlayPhase::LivePlay {
@@ -455,6 +543,7 @@ fn update_audio_ambience_and_events(
                 m.push_voice(SfxKind::CrowdCheer { intensity: 0.9 }, 3.4, 0.14, 0.25);
             }
             PlayOutcome::InterceptionAt { .. }
+            | PlayOutcome::SackedAt { .. }
             | PlayOutcome::FumbleRecoveredAt { .. }
             | PlayOutcome::FumbleOutOfBounds { .. } => {
                 m.crowd_excitement_target = 0.85;

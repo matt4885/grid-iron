@@ -8,6 +8,7 @@ use gridiron_core::TeamSide;
 use crate::camera::{CameraMode, CameraRig};
 use crate::field::MatchState;
 use crate::player::{ControlState, FootballPlayer, PlayPhase};
+use crate::settings::GameSettings;
 
 #[derive(Component)]
 pub struct FirstPersonVisorRoot;
@@ -340,6 +341,8 @@ pub fn spawn_first_person_visor(
 pub fn update_first_person_visor(
     time: Res<Time>,
     phase: Res<State<PlayPhase>>,
+    pause_state: Option<Res<State<crate::replay::GamePauseState>>>,
+    settings: Option<Res<GameSettings>>,
     match_state: Res<MatchState>,
     rig: Res<CameraRig>,
     control: Res<ControlState>,
@@ -369,7 +372,13 @@ pub fn update_first_person_visor(
             }
         }
     }
-    let show = *phase.get() != PlayPhase::MatchSetup
+    let in_replay = pause_state
+        .as_deref()
+        .is_some_and(|ps| *ps.get() == crate::replay::GamePauseState::InstantReplay);
+    let visor_enabled = settings.as_deref().is_none_or(|s| s.show_helmet_visor);
+    let show = visor_enabled
+        && !in_replay
+        && !matches!(*phase.get(), PlayPhase::MatchSetup | PlayPhase::SeasonHub)
         && !matches!(
             match_state.rules.snap_kind,
             gridiron_core::SnapKind::Halftime | gridiron_core::SnapKind::GameOver

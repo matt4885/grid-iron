@@ -5,6 +5,7 @@ pub mod officiating;
 pub mod playbook;
 pub mod position;
 pub mod rules;
+pub mod season;
 pub mod stats;
 
 pub use ballistics::*;
@@ -14,4 +15,5 @@ pub use officiating::*;
 pub use playbook::*;
 pub use position::*;
 pub use rules::*;
+pub use season::*;
 pub use stats::*;

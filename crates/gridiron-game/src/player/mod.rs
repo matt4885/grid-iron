@@ -3,9 +3,12 @@ pub mod movement;
 pub mod physics;
 pub mod ragdoll;
 
+use bevy::animation::animate_targets;
 use bevy::prelude::*;
 use bevy::transform::TransformSystems;
 use gridiron_core::*;
+
+use crate::replay::GamePauseState;
 
 pub struct PlayerPlugin;
 
@@ -29,7 +32,7 @@ impl Plugin for PlayerPlugin {
                     mesh::build_player_animation_graph,
                     mesh::sync_team_uniform_materials,
                     mesh::setup_spawned_player_rigs,
-                    mesh::drive_player_animations,
+                    mesh::drive_player_animations.run_if(in_state(GamePauseState::Running)),
                     mesh::update_player_indicators,
                     mesh::update_first_person_head_visibility,
                 )
@@ -37,7 +40,10 @@ impl Plugin for PlayerPlugin {
             )
             .add_systems(
                 PostUpdate,
-                mesh::apply_procedural_motion_polish.before(TransformSystems::Propagate),
+                mesh::apply_procedural_motion_polish
+                    .after(animate_targets)
+                    .before(TransformSystems::Propagate)
+                    .run_if(in_state(GamePauseState::Running)),
             );
     }
 }
@@ -47,6 +53,7 @@ impl Plugin for PlayerPlugin {
 pub enum PlayPhase {
     #[default]
     MatchSetup,
+    SeasonHub,
     PlayCall,
     PreSnap,
     LivePlay,
@@ -100,6 +107,77 @@ pub enum DiveKind {
     Yardage,
 }
 
+/// Active ball-carrier, open-field defender, or trench pass-rush skill move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillMoveKind {
+    JukeLeft,
+    JukeRight,
+    Spin,
+    StiffArm,
+    Truck,
+    QbSlide,
+    HitStick,
+    StripAttempt,
+    PassRushSwimLeft,
+    PassRushSwimRight,
+    PassRushBull,
+    PassRushRipLeft,
+    PassRushRipRight,
+    PassRushSpin,
+}
+
+impl SkillMoveKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SkillMoveKind::JukeLeft => "JUKE LEFT",
+            SkillMoveKind::JukeRight => "JUKE RIGHT",
+            SkillMoveKind::Spin => "SPIN MOVE",
+            SkillMoveKind::StiffArm => "STIFF ARM",
+            SkillMoveKind::Truck => "TRUCK",
+            SkillMoveKind::QbSlide => "QB SLIDE",
+            SkillMoveKind::HitStick => "HIT STICK",
+            SkillMoveKind::StripAttempt => "STRIP BALL",
+            SkillMoveKind::PassRushSwimLeft => "SWIM LEFT",
+            SkillMoveKind::PassRushSwimRight => "SWIM RIGHT",
+            SkillMoveKind::PassRushBull => "BULL RUSH",
+            SkillMoveKind::PassRushRipLeft => "DIP & RIP L",
+            SkillMoveKind::PassRushRipRight => "DIP & RIP R",
+            SkillMoveKind::PassRushSpin => "SPIN COUNTER",
+        }
+    }
+}
+
+/// Explicit trench-combat action phase so OL and DL NEVER play the same symmetrical clip!
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TrenchActionKind {
+    #[default]
+    None,
+    OlPassPunch,
+    OlPassMirror,
+    OlAnchorRecoil,
+    OlRunDrive,
+    OlReachBlock,
+    DlBullRush,
+    DlHandFight,
+    DlSwimLeft,
+    DlSwimRight,
+    DlRipLeft,
+    DlRipRight,
+    DlSpinMove,
+    Staggered,
+}
+
+/// Primary pass-rush plan for a defensive lineman on the current rep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DlRushStyle {
+    #[default]
+    HandFight,
+    PowerBull,
+    EdgeDipRip,
+    FinesseSwim,
+    CounterSpin,
+}
+
 /// Cached glTF bone entities for a player so `RagdollPlugin` can spawn an 11-body
 /// articulated Avian 3D ragdoll and sync it top-down back into the `SkinnedMesh` skeleton.
 #[derive(Component, Clone, Default)]
@@ -139,6 +217,8 @@ pub struct FootballPlayer {
     pub route_waypoint_idx: usize,
     pub start_world_pos: Vec3,
     pub stamina: f32,
+    pub stamina_exhausted: bool,
+    pub stamina_regen_delay: f32,
     pub knocked_down: bool,
     pub ragdoll_active: bool,
     /// NFL Rule 7 Down-by-Contact flag: true if contacted by an opponent during/before going down.
@@ -154,10 +234,22 @@ pub struct FootballPlayer {
     pub facing_yaw: f32,
     pub is_engaged_blocking: bool,
     pub engaged_face_dir: Vec3,
+    pub trench_action: TrenchActionKind,
+    pub trench_action_timer: f32,
+    pub trench_engage_time: f32,
+    pub trench_leverage: f32,
+    pub trench_impact_timer: f32,
+    pub trench_partner: Option<Entity>,
+    pub dl_rush_style: DlRushStyle,
     pub shed_timer: f32,
     pub rush_move_timer: f32,
+    /// Post-snap visual reaction / stance-uncoil delay (seconds) before AI launches off the ball.
+    pub snap_reaction_timer: f32,
     pub is_wrapping_carrier: bool,
     pub has_thrown_or_handed_off: bool,
+    /// Brief post-handoff window (`0.85s`) on both QB and RB so their capsules smoothly slip past
+    /// each other without snagging in the mesh lane.
+    pub handoff_grace_timer: f32,
     pub wrapped_by: Vec<Entity>,
     pub wrap_timer: f32,
     pub best_forward_yard: Option<f32>,
@@ -178,6 +270,12 @@ pub struct FootballPlayer {
     pub throw_release_timer: f32,
     pub ai_throw_windup_timer: f32,
     pub ai_pending_throw_vel: Option<Vec3>,
+    pub active_skill_move: Option<SkillMoveKind>,
+    pub skill_move_timer: f32,
+    pub skill_move_duration: f32,
+    pub skill_move_dir: Vec3,
+    pub evasion_window: f32,
+    pub qb_slide_active: bool,
 }
 
 /// Desired movement and actions produced either by KB/M input (controlled player)
@@ -191,6 +289,7 @@ pub struct PlayerControlIntent {
     pub action_dive: bool,
     pub action_jump: bool,
     pub requested_dive_kind: Option<DiveKind>,
+    pub requested_skill_move: Option<SkillMoveKind>,
     pub low_pad_stance: bool,
 }
 

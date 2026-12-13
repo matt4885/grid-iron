@@ -65,6 +65,8 @@ pub enum PenaltyKind {
     Offsides,
     FalseStart,
     DelayOfGame,
+    IllegalMotion,
+    IllegalTouching,
 }
 
 impl PenaltyKind {
@@ -79,6 +81,8 @@ impl PenaltyKind {
             PenaltyKind::Offsides => "OFFSIDES",
             PenaltyKind::FalseStart => "FALSE START",
             PenaltyKind::DelayOfGame => "DELAY OF GAME",
+            PenaltyKind::IllegalMotion => "ILLEGAL MOTION",
+            PenaltyKind::IllegalTouching => "ILLEGAL TOUCHING (ONSIDE)",
         }
     }
 
@@ -93,6 +97,8 @@ impl PenaltyKind {
             PenaltyKind::Offsides => "5 YDS (FREE PLAY)",
             PenaltyKind::FalseStart => "5 YDS (DEAD BALL)",
             PenaltyKind::DelayOfGame => "5 YDS (DEAD BALL)",
+            PenaltyKind::IllegalMotion => "5 YDS, REPLAY DOWN",
+            PenaltyKind::IllegalTouching => "RECEIVING TEAM BALL AT SPOT",
         }
     }
 
@@ -105,7 +111,9 @@ impl PenaltyKind {
             | PenaltyKind::IneligibleDownfield
             | PenaltyKind::Offsides
             | PenaltyKind::FalseStart
-            | PenaltyKind::DelayOfGame => 5,
+            | PenaltyKind::DelayOfGame
+            | PenaltyKind::IllegalMotion => 5,
+            PenaltyKind::IllegalTouching => 0,
         }
     }
 
@@ -116,7 +124,8 @@ impl PenaltyKind {
             PenaltyKind::RoughingThePasser => 85,
             PenaltyKind::OffensivePassInterference => 70,
             PenaltyKind::IllegalForwardPass | PenaltyKind::PassBeyondLineOfScrimmage => 65,
-            PenaltyKind::IneligibleDownfield => 40,
+            PenaltyKind::IllegalTouching => 50,
+            PenaltyKind::IneligibleDownfield | PenaltyKind::IllegalMotion => 40,
             PenaltyKind::Offsides | PenaltyKind::FalseStart | PenaltyKind::DelayOfGame => 30,
         }
     }
@@ -160,6 +169,10 @@ pub enum PlayEvent {
         world_pos: [f32; 3],
     },
     PreSnapNeutralZoneBreach {
+        team: TeamSide,
+        world_pos: [f32; 3],
+    },
+    PreSnapIllegalMotion {
         team: TeamSide,
         world_pos: [f32; 3],
     },
@@ -423,6 +436,21 @@ impl PlayLedger {
                     newly_thrown.push(f);
                 }
             }
+
+            PlayEvent::PreSnapIllegalMotion { team, world_pos } => {
+                if !flags_active || self.snap_kind.is_kick_play() {
+                    return newly_thrown;
+                }
+                if let Some(f) = self.record_flag(PenaltyFlag {
+                    kind: PenaltyKind::IllegalMotion,
+                    against: team,
+                    spot_offense_yard: self.los_yard,
+                    is_dead_ball: false,
+                    world_pos,
+                }) {
+                    newly_thrown.push(f);
+                }
+            }
         }
 
         newly_thrown
@@ -671,6 +699,7 @@ pub fn apply_penalty_decision(
             // 15 yards tacked onto the end of a positive play (or previous spot) + Automatic 1st Down!
             let base_spot = match outcome {
                 PlayOutcome::TackledAt { offense_yard }
+                | PlayOutcome::SackedAt { offense_yard }
                 | PlayOutcome::OutOfBoundsAt { offense_yard }
                     if offense_yard > old_los =>
                 {
@@ -737,7 +766,10 @@ pub fn apply_penalty_decision(
             }
         }
 
-        PenaltyKind::IneligibleDownfield | PenaltyKind::FalseStart | PenaltyKind::DelayOfGame => {
+        PenaltyKind::IneligibleDownfield
+        | PenaltyKind::FalseStart
+        | PenaltyKind::DelayOfGame
+        | PenaltyKind::IllegalMotion => {
             let new_los = apply_yardage_with_half_distance(old_los, -5.0);
             rules.snap_kind = SnapKind::Scrimmage;
             rules.line_of_scrimmage_yd = new_los;
@@ -750,6 +782,29 @@ pub fn apply_penalty_decision(
                 yards_gained: new_los - old_los,
                 first_down: false,
                 turnover: false,
+                scored_points: 0,
+                scoring_team: None,
+            }
+        }
+
+        PenaltyKind::IllegalTouching => {
+            let recv_spot = (100.0 - primary.spot_offense_yard).clamp(1.0, 99.0);
+            rules.snap_kind = SnapKind::Scrimmage;
+            rules.possession = defense;
+            rules.down = 1;
+            rules.line_of_scrimmage_yd = recv_spot;
+            rules.first_down_line_yd = (recv_spot + 10.0).min(100.0);
+            rules.clock.clock_running = false;
+            PlayResolution {
+                headline: format!(
+                    "PENALTY ({}): ILLEGAL TOUCHING — {} BALL AT {}",
+                    primary.against.label(),
+                    defense.label(),
+                    format_yard_line(recv_spot)
+                ),
+                yards_gained: 0.0,
+                first_down: true,
+                turnover: true,
                 scored_points: 0,
                 scoring_team: None,
             }

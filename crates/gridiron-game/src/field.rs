@@ -196,6 +196,7 @@ pub struct MatchState {
     pub last_headline: String,
     pub play_dead_timer: f32,
     pub show_play_art: bool,
+    pub play_flipped: bool,
 }
 
 impl Default for MatchState {
@@ -223,6 +224,7 @@ impl MatchState {
             last_headline: "OPENING KICKOFF — AIM [A/D], HOLD [SPACE/LMB] TO KICK".to_string(),
             play_dead_timer: 0.0,
             show_play_art: true,
+            play_flipped: false,
         }
     }
 
@@ -272,8 +274,27 @@ impl MatchState {
         self.defensive_play_idx = 0;
         self.defensive_st_call = DefensiveStCall::Auto;
         self.play_dead_timer = 0.0;
+        self.play_flipped = false;
         self.last_headline =
             "OPENING KICKOFF — AIM [A/D], HOLD [SPACE/LMB] TO KICK".to_string();
+    }
+
+    pub fn active_offensive_play_resolved(&self) -> PlayDefinition {
+        let base = self.active_offensive_play();
+        if self.play_flipped && !self.rules.snap_kind.is_kick_play() {
+            base.flipped()
+        } else {
+            base.clone()
+        }
+    }
+
+    pub fn active_defensive_play_resolved(&self) -> PlayDefinition {
+        let base = self.active_defensive_play();
+        if self.play_flipped && !self.rules.snap_kind.is_kick_play() {
+            base.flipped()
+        } else {
+            base.clone()
+        }
     }
 
     pub fn active_offensive_play(&self) -> &PlayDefinition {

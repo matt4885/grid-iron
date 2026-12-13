@@ -2,8 +2,10 @@ use bevy::prelude::*;
 use gridiron_core::{SnapKind, TeamSide};
 
 use crate::field::MatchState;
+use crate::gamepad::GamepadFrameState;
 use crate::play::{CpuCoordinatorState, ResetFormationMessage};
 use crate::player::PlayPhase;
+use crate::season_ui::ActiveSeasonSession;
 use crate::setup::StartMatchMessage;
 
 pub struct GameScreensPlugin;
@@ -45,6 +47,7 @@ enum GameScreenAction {
     StartSecondHalf,
     Rematch,
     NewMatchup,
+    ReturnToSeasonHub,
 }
 
 #[derive(Message, Clone, Copy)]
@@ -54,6 +57,7 @@ fn sync_halftime_and_postgame_screen(
     mut commands: Commands,
     phase: Res<State<PlayPhase>>,
     match_state: Res<MatchState>,
+    mut season_session: Option<ResMut<ActiveSeasonSession>>,
     mut active: ResMut<ActiveGameScreen>,
 ) {
     let desired = if *phase.get() == PlayPhase::PreSnap {
@@ -79,7 +83,37 @@ fn sync_halftime_and_postgame_screen(
         return;
     }
 
-    let overlay = spawn_broadcast_report(&mut commands, &match_state, desired);
+    // If finishing a PGFL Season game, commit the score & stats once and auto-save!
+    let mut is_season_match = false;
+    if desired == ScreenKind::PostGame {
+        if let Some(sess) = season_session.as_deref_mut() {
+            if let Some(ctx) = sess.in_season_match.as_mut() {
+                is_season_match = true;
+                if !ctx.committed {
+                    ctx.committed = true;
+                    let game_idx = ctx.game_idx;
+                    let hs = match_state.rules.home_score;
+                    let as_ = match_state.rules.away_score;
+                    let went_ot = match_state.rules.is_overtime();
+                    if let Some(ref mut season) = sess.season {
+                        season.record_current_stage_game_and_advance(
+                            &match_state.league,
+                            game_idx,
+                            hs,
+                            as_,
+                            went_ot,
+                            Some(&match_state.stats),
+                        );
+                    }
+                    if !cfg!(test) {
+                        sess.save_if_active();
+                    }
+                }
+            }
+        }
+    }
+
+    let overlay = spawn_broadcast_report(&mut commands, &match_state, desired, is_season_match);
     active.entity = Some(overlay);
 }
 
@@ -138,6 +172,7 @@ fn spawn_broadcast_report(
     commands: &mut Commands,
     match_state: &MatchState,
     kind: ScreenKind,
+    is_season_match: bool,
 ) -> Entity {
     let rules = &match_state.rules;
     let away = match_state.away_team();
@@ -152,14 +187,15 @@ fn spawn_broadcast_report(
         None
     };
 
+    let ot_tag = if rules.is_overtime() { " (OT)" } else { "" };
     let banner_title = match kind {
         ScreenKind::Halftime => "PGFL HALFTIME REPORT".to_string(),
         ScreenKind::PostGame => match winning_team {
             Some(TeamSide::Home) => {
-                format!("FINAL  //  {} WIN!", home.full_name().to_uppercase())
+                format!("FINAL{ot_tag}  //  {} WIN!", home.full_name().to_uppercase())
             }
             Some(TeamSide::Away) => {
-                format!("FINAL  //  {} WIN!", away.full_name().to_uppercase())
+                format!("FINAL{ot_tag}  //  {} WIN!", away.full_name().to_uppercase())
             }
             None => "FINAL  //  TIE GAME!".to_string(),
         },
@@ -246,24 +282,45 @@ fn spawn_broadcast_report(
         .id();
     commands.entity(card).add_child(header);
 
-    // 2. Quarter-by-Quarter Linescore Table (Tecmo / Retro Bowl classic!)
+    // 2. Quarter-by-Quarter Linescore Table (Tecmo / Retro Bowl classic, with conditional OT column!)
     let aq = stats.away.points_by_quarter;
     let hq = stats.home.points_by_quarter;
-    let linescore_str = format!(
-        "TEAM                 Q1    Q2    Q3    Q4   |  TOTAL\n{:<18}  {:>3}   {:>3}   {:>3}   {:>3}   |   {:>3}\n{:<18}  {:>3}   {:>3}   {:>3}   {:>3}   |   {:>3}",
-        format!("{} ({})", away.name, away.abbr),
-        aq[0],
-        aq[1],
-        aq[2],
-        aq[3],
-        rules.away_score,
-        format!("{} ({})", home.name, home.abbr),
-        hq[0],
-        hq[1],
-        hq[2],
-        hq[3],
-        rules.home_score,
-    );
+    let show_ot = rules.is_overtime() || aq[4] > 0 || hq[4] > 0;
+    let linescore_str = if show_ot {
+        format!(
+            "TEAM                 Q1    Q2    Q3    Q4    OT   |  TOTAL\n{:<18}  {:>3}   {:>3}   {:>3}   {:>3}   {:>3}   |   {:>3}\n{:<18}  {:>3}   {:>3}   {:>3}   {:>3}   {:>3}   |   {:>3}",
+            format!("{} ({})", away.name, away.abbr),
+            aq[0],
+            aq[1],
+            aq[2],
+            aq[3],
+            aq[4],
+            rules.away_score,
+            format!("{} ({})", home.name, home.abbr),
+            hq[0],
+            hq[1],
+            hq[2],
+            hq[3],
+            hq[4],
+            rules.home_score,
+        )
+    } else {
+        format!(
+            "TEAM                 Q1    Q2    Q3    Q4   |  TOTAL\n{:<18}  {:>3}   {:>3}   {:>3}   {:>3}   |   {:>3}\n{:<18}  {:>3}   {:>3}   {:>3}   {:>3}   |   {:>3}",
+            format!("{} ({})", away.name, away.abbr),
+            aq[0],
+            aq[1],
+            aq[2],
+            aq[3],
+            rules.away_score,
+            format!("{} ({})", home.name, home.abbr),
+            hq[0],
+            hq[1],
+            hq[2],
+            hq[3],
+            rules.home_score,
+        )
+    };
     let linescore = commands
         .spawn((
             Node {
@@ -511,22 +568,33 @@ fn spawn_broadcast_report(
             commands.entity(footer).add_child(btn);
         }
         ScreenKind::PostGame => {
-            let rematch_btn = spawn_report_button(
-                commands,
-                "[R]  INSTANT REMATCH",
-                GameScreenAction::Rematch,
-                Color::srgb(0.14, 0.52, 0.25),
-                Color::srgb(0.20, 0.68, 0.34),
-            );
-            let new_btn = spawn_report_button(
-                commands,
-                "[ENTER]  NEW MATCHUP",
-                GameScreenAction::NewMatchup,
-                Color::srgb(0.16, 0.26, 0.44),
-                Color::srgb(0.24, 0.38, 0.62),
-            );
-            commands.entity(footer).add_child(rematch_btn);
-            commands.entity(footer).add_child(new_btn);
+            if is_season_match {
+                let hub_btn = spawn_report_button(
+                    commands,
+                    "[ENTER]  RETURN TO PGFL SEASON HUB",
+                    GameScreenAction::ReturnToSeasonHub,
+                    Color::srgb(0.76, 0.58, 0.10),
+                    Color::srgb(0.92, 0.72, 0.18),
+                );
+                commands.entity(footer).add_child(hub_btn);
+            } else {
+                let rematch_btn = spawn_report_button(
+                    commands,
+                    "[R]  INSTANT REMATCH",
+                    GameScreenAction::Rematch,
+                    Color::srgb(0.14, 0.52, 0.25),
+                    Color::srgb(0.20, 0.68, 0.34),
+                );
+                let new_btn = spawn_report_button(
+                    commands,
+                    "[ENTER]  NEW MATCHUP",
+                    GameScreenAction::NewMatchup,
+                    Color::srgb(0.16, 0.26, 0.44),
+                    Color::srgb(0.24, 0.38, 0.62),
+                );
+                commands.entity(footer).add_child(rematch_btn);
+                commands.entity(footer).add_child(new_btn);
+            }
         }
         ScreenKind::None => {}
     }
@@ -537,17 +605,31 @@ fn spawn_broadcast_report(
 fn handle_game_screen_actions(
     mut reader: MessageReader<GameScreenActionMessage>,
     keys: Res<ButtonInput<KeyCode>>,
+    gp: Res<GamepadFrameState>,
     active: Res<ActiveGameScreen>,
+    season_session: Option<Res<ActiveSeasonSession>>,
     mut match_state: ResMut<MatchState>,
     mut cpu_coord: ResMut<CpuCoordinatorState>,
     mut reset_writer: MessageWriter<ResetFormationMessage>,
     mut start_writer: MessageWriter<StartMatchMessage>,
     mut next_phase: ResMut<NextState<PlayPhase>>,
 ) {
+    let in_season = season_session
+        .as_deref()
+        .is_some_and(ActiveSeasonSession::is_in_season_match);
     let mut action = reader.read().next().map(|m| m.0);
     if action.is_none() {
         match active.kind {
-            ScreenKind::PostGame if keys.just_pressed(KeyCode::KeyR) => {
+            ScreenKind::PostGame if keys.just_pressed(KeyCode::Enter) || gp.south_just_pressed => {
+                action = Some(if in_season {
+                    GameScreenAction::ReturnToSeasonHub
+                } else {
+                    GameScreenAction::NewMatchup
+                });
+            }
+            ScreenKind::PostGame
+                if !in_season && (keys.just_pressed(KeyCode::KeyR) || gp.west_just_pressed) =>
+            {
                 action = Some(GameScreenAction::Rematch);
             }
             _ => {}
@@ -565,7 +647,6 @@ fn handle_game_screen_actions(
             reset_writer.write(ResetFormationMessage);
         }
         GameScreenAction::Rematch => {
-            // Re-run StartMatchMessage via MatchSetup transition or direct clean match reset
             let cfg = match_state.rules.config.clone();
             match_state.start_new_match(cfg);
             cpu_coord.play_called_for_snap = false;
@@ -574,6 +655,9 @@ fn handle_game_screen_actions(
         }
         GameScreenAction::NewMatchup => {
             next_phase.set(PlayPhase::MatchSetup);
+        }
+        GameScreenAction::ReturnToSeasonHub => {
+            next_phase.set(PlayPhase::SeasonHub);
         }
     }
     for _ in reader.read() {}

@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 
 use avian3d::prelude::*;
+use bevy::animation::animate_targets;
 use bevy::math::Affine3A;
 use bevy::prelude::*;
 use bevy::transform::TransformSystems;
 
 use crate::ball::{BallState, GameLayer};
-use crate::player::mesh::PlayerVisualAssets;
+use crate::player::mesh::{apply_procedural_motion_polish, PlayerVisualAssets};
 use crate::player::{FootballPlayer, PlayPhase, RagdollBoneMap};
+use crate::replay::GamePauseState;
 
 pub struct RagdollPlugin;
 
@@ -31,7 +33,10 @@ impl Plugin for RagdollPlugin {
                 PostUpdate,
                 (sync_ragdoll_to_skeleton, blend_ragdoll_recovery_to_anim)
                     .chain()
-                    .before(TransformSystems::Propagate),
+                    .after(animate_targets)
+                    .before(apply_procedural_motion_polish)
+                    .before(TransformSystems::Propagate)
+                    .run_if(in_state(GamePauseState::Running)),
             );
     }
 }

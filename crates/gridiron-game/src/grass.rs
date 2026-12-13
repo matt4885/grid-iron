@@ -8,6 +8,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use gridiron_core::*;
 
 use crate::camera::{CameraRig, MainGameCamera};
+use crate::settings::{GameSettings, GrassQuality};
 
 /// Number of stacked volumetric shell layers (Rocket League / Viva Pinata shell texturing).
 pub const GRASS_SHELL_COUNT: usize = 12;
@@ -695,13 +696,44 @@ pub fn should_shell_layer_be_visible(dist_m: f32, layer_index: usize) -> bool {
     }
 }
 
+pub fn should_shell_layer_be_visible_for_quality(
+    dist_m: f32,
+    layer_index: usize,
+    quality: GrassQuality,
+) -> bool {
+    match quality {
+        GrassQuality::Off => false,
+        GrassQuality::Low => {
+            if dist_m <= 20.0 {
+                layer_index < 4
+            } else if dist_m <= 34.0 {
+                layer_index < 2
+            } else {
+                false
+            }
+        }
+        GrassQuality::Medium => {
+            if dist_m <= 28.0 {
+                layer_index < 8
+            } else if dist_m <= 44.0 {
+                layer_index < 4
+            } else {
+                false
+            }
+        }
+        GrassQuality::High => should_shell_layer_be_visible(dist_m, layer_index),
+    }
+}
+
 /// Smoothly culls upper fine-tip grass shells at mid/far camera distances for crisp zero-shimmer
 /// rendering and locked high FPS across the 120-yard stadium.
 pub fn update_grass_chunk_lod(
     rig: Option<Res<CameraRig>>,
+    settings: Option<Res<GameSettings>>,
     cam_q: Query<&Transform, With<MainGameCamera>>,
     mut shells: Query<(&mut GrassShellLayer, &mut Visibility)>,
 ) {
+    let grass_quality = settings.as_deref().map_or(GrassQuality::High, |s| s.grass);
     let cam_xz = cam_q
         .single()
         .map(|tf| Vec2::new(tf.translation.x, tf.translation.z))
@@ -714,7 +746,7 @@ pub fn update_grass_chunk_lod(
 
     for (mut shell, mut vis) in &mut shells {
         let dist = shell.center_xz.distance(cam_xz);
-        let want_vis = should_shell_layer_be_visible(dist, shell.layer_index);
+        let want_vis = should_shell_layer_be_visible_for_quality(dist, shell.layer_index, grass_quality);
         if want_vis != shell.is_visible {
             shell.is_visible = want_vis;
             *vis = if want_vis {

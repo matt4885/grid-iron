@@ -12,9 +12,10 @@ use gridiron_core::{Position, *};
 use crate::ball::{BallState, Football, GameLayer, ThrowChargeState};
 use crate::camera::{CameraMode, CameraRig};
 use crate::field::MatchState;
+use crate::kicking::KickMeterState;
 use crate::player::{
-    is_qb_pocket_mode, ControlState, DiveKind, FootballPlayer, HuddleBreakTarget, PlayPhase,
-    PlayerControlIntent, RagdollBoneMap, TurnoverGainKind,
+    is_qb_pocket_mode, ControlState, DiveKind, DlRushStyle, FootballPlayer, HuddleBreakTarget,
+    PlayPhase, PlayerControlIntent, RagdollBoneMap, TrenchActionKind, TurnoverGainKind,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -28,7 +29,22 @@ pub enum PlayerAnimKind {
     ThrowRelease,
     CatchReach,
     BlockEngage,
+    OlPassPunch,
+    OlPassMirror,
+    OlAnchorRecoil,
+    OlRunDrive,
+    OlReachBlock,
+    DlBullRush,
+    DlHandFight,
+    DlSwimLeft,
+    DlSwimRight,
+    DlRipLeft,
+    DlRipRight,
+    DlSpinMove,
+    TrenchStagger,
     TackleWrap,
+    HolderKneel,
+    KickWindup,
     Kick,
     TackleDive,
     CatchDive,
@@ -50,7 +66,7 @@ pub enum PlayerAnimKind {
 }
 
 impl PlayerAnimKind {
-    const ALL: [(PlayerAnimKind, &'static str); 28] = [
+    const ALL: [(PlayerAnimKind, &'static str); 43] = [
         (PlayerAnimKind::Idle, "Idle"),
         (PlayerAnimKind::ThreePointStance, "ThreePointStance"),
         (PlayerAnimKind::Run, "Run"),
@@ -60,7 +76,22 @@ impl PlayerAnimKind {
         (PlayerAnimKind::ThrowRelease, "ThrowRelease"),
         (PlayerAnimKind::CatchReach, "CatchReach"),
         (PlayerAnimKind::BlockEngage, "BlockEngage"),
+        (PlayerAnimKind::OlPassPunch, "OlPassPunch"),
+        (PlayerAnimKind::OlPassMirror, "OlPassMirror"),
+        (PlayerAnimKind::OlAnchorRecoil, "OlAnchorRecoil"),
+        (PlayerAnimKind::OlRunDrive, "OlRunDrive"),
+        (PlayerAnimKind::OlReachBlock, "OlReachBlock"),
+        (PlayerAnimKind::DlBullRush, "DlBullRush"),
+        (PlayerAnimKind::DlHandFight, "DlHandFight"),
+        (PlayerAnimKind::DlSwimLeft, "DlSwimLeft"),
+        (PlayerAnimKind::DlSwimRight, "DlSwimRight"),
+        (PlayerAnimKind::DlRipLeft, "DlRipLeft"),
+        (PlayerAnimKind::DlRipRight, "DlRipRight"),
+        (PlayerAnimKind::DlSpinMove, "DlSpinMove"),
+        (PlayerAnimKind::TrenchStagger, "TrenchStagger"),
         (PlayerAnimKind::TackleWrap, "TackleWrap"),
+        (PlayerAnimKind::HolderKneel, "HolderKneel"),
+        (PlayerAnimKind::KickWindup, "KickWindup"),
         (PlayerAnimKind::Kick, "Kick"),
         (PlayerAnimKind::TackleDive, "TackleDive"),
         (PlayerAnimKind::CatchDive, "CatchDive"),
@@ -182,25 +213,28 @@ fn create_uniform_handles(
     TeamUniformHandles {
         jersey: materials.add(StandardMaterial {
             base_color: Color::srgb(kit.jersey.0, kit.jersey.1, kit.jersey.2),
-            perceptual_roughness: 0.70,
+            perceptual_roughness: 0.86,
+            reflectance: 0.22,
             ..default()
         }),
         accent: materials.add(StandardMaterial {
             base_color: Color::srgb(kit.accent.0, kit.accent.1, kit.accent.2),
-            perceptual_roughness: 0.50,
+            perceptual_roughness: 0.60,
+            reflectance: 0.30,
             ..default()
         }),
         pants: materials.add(StandardMaterial {
             base_color: Color::srgb(kit.pants.0, kit.pants.1, kit.pants.2),
             perceptual_roughness: 0.74,
+            reflectance: 0.26,
             ..default()
         }),
         helmet: materials.add(StandardMaterial {
             base_color: Color::srgb(kit.helmet.0, kit.helmet.1, kit.helmet.2),
-            metallic: 0.42,
+            metallic: 0.36,
             perceptual_roughness: 0.14,
             clearcoat: 1.0,
-            clearcoat_perceptual_roughness: 0.06,
+            clearcoat_perceptual_roughness: 0.05,
             ..default()
         }),
         helmet_stripe: materials.add(StandardMaterial {
@@ -210,14 +244,15 @@ fn create_uniform_handles(
                 kit.helmet_stripe.2,
             ),
             metallic: 0.18,
-            perceptual_roughness: 0.20,
-            clearcoat: 0.85,
-            clearcoat_perceptual_roughness: 0.08,
+            perceptual_roughness: 0.18,
+            clearcoat: 0.88,
+            clearcoat_perceptual_roughness: 0.07,
             ..default()
         }),
         socks: materials.add(StandardMaterial {
             base_color: Color::srgb(kit.socks.0, kit.socks.1, kit.socks.2),
-            perceptual_roughness: 0.80,
+            perceptual_roughness: 0.90,
+            reflectance: 0.18,
             ..default()
         }),
         numeral_fill: kit.numeral_fill,
@@ -284,7 +319,8 @@ pub fn init_player_visual_assets(
         .map(|(r, g, b)| {
             materials.add(StandardMaterial {
                 base_color: Color::srgb(r, g, b),
-                perceptual_roughness: 0.78,
+                perceptual_roughness: 0.62,
+                reflectance: 0.30,
                 ..default()
             })
         })
@@ -411,6 +447,8 @@ pub fn spawn_player_entity(
                 route_waypoint_idx: 0,
                 start_world_pos: spawn_pos,
                 stamina: 1.0,
+                stamina_exhausted: false,
+                stamina_regen_delay: 0.0,
                 knocked_down: false,
                 ragdoll_active: false,
                 touched_by_opponent_for_down: false,
@@ -425,10 +463,19 @@ pub fn spawn_player_entity(
                 facing_yaw,
                 is_engaged_blocking: false,
                 engaged_face_dir: Vec3::ZERO,
+                trench_action: TrenchActionKind::None,
+                trench_action_timer: 0.0,
+                trench_engage_time: 0.0,
+                trench_leverage: 0.0,
+                trench_impact_timer: 0.0,
+                trench_partner: None,
+                dl_rush_style: DlRushStyle::HandFight,
                 shed_timer: 0.0,
-                rush_move_timer: 0.45,
+                rush_move_timer: 1.25,
+                snap_reaction_timer: 0.0,
                 is_wrapping_carrier: false,
                 has_thrown_or_handed_off: false,
+                handoff_grace_timer: 0.0,
                 wrapped_by: Vec::new(),
                 wrap_timer: 0.0,
                 best_forward_yard: None,
@@ -444,6 +491,12 @@ pub fn spawn_player_entity(
                 throw_release_timer: 0.0,
                 ai_throw_windup_timer: 0.0,
                 ai_pending_throw_vel: None,
+                active_skill_move: None,
+                skill_move_timer: 0.0,
+                skill_move_duration: 0.0,
+                skill_move_dir: Vec3::ZERO,
+                evasion_window: 0.0,
+                qb_slide_active: false,
             },
             RagdollBoneMap::default(),
             ProceduralMotionState::default(),
@@ -457,9 +510,11 @@ pub fn spawn_player_entity(
                 ),
                 Mass(attrs.mass_kg),
                 LockedAxes::ROTATION_LOCKED,
-                LinearDamping(0.35),
+                LinearDamping(0.05),
                 AngularDamping(1.2),
-                Friction::new(0.65),
+                // Zero ground sliding friction on upright capsules so cleat locomotion uses a clean
+                // 1:1 NFL force-velocity model (ragdoll limbs use their own high turf friction).
+                Friction::ZERO.with_combine_rule(CoefficientCombine::Min),
                 Restitution::new(0.08),
                 CollidingEntities::default(),
                 CollisionEventsEnabled,
@@ -499,7 +554,7 @@ pub fn spawn_player_entity(
     root
 }
 
-/// Draws a crisp athletic varsity block digit (`0..=9`) into a 1-byte occupancy mask.
+/// Draws a crisp chamfered athletic varsity block digit (`0..=9`) into a 1-byte occupancy mask.
 fn stamp_varsity_digit(
     mask: &mut [u8],
     size: usize,
@@ -509,7 +564,8 @@ fn stamp_varsity_digit(
     dw: f32,
     dh: f32,
 ) {
-    let t = 0.25_f32;
+    let t = 0.24_f32;
+    let c = 0.17_f32; // 45-degree athletic corner chamfer in normalized digit space
     let rects: &[(f32, f32, f32, f32)] = match digit {
         0 => &[
             (0.0, 0.0, 1.0, t),
@@ -519,7 +575,7 @@ fn stamp_varsity_digit(
         ],
         1 => &[
             (0.38, 0.0, 0.38 + t, 1.0),
-            (0.14, 0.0, 0.44, t),
+            (0.14, 0.0, 0.44, t * 0.92),
             (0.12, 1.0 - t * 0.88, 0.88, 1.0),
         ],
         2 => &[
@@ -531,7 +587,7 @@ fn stamp_varsity_digit(
         ],
         3 => &[
             (0.0, 0.0, 1.0, t),
-            (0.18, 0.39, 1.0, 0.39 + t),
+            (0.20, 0.39, 1.0, 0.39 + t),
             (0.0, 1.0 - t, 1.0, 1.0),
             (1.0 - t, 0.0, 1.0, 1.0),
         ],
@@ -557,7 +613,7 @@ fn stamp_varsity_digit(
         7 => &[
             (0.0, 0.0, 1.0, t),
             (1.0 - t, 0.0, 1.0, 1.0),
-            (0.0, 0.0, t, 0.28),
+            (0.0, 0.0, t, 0.27),
         ],
         8 => &[
             (0.0, 0.0, 1.0, t),
@@ -576,15 +632,68 @@ fn stamp_varsity_digit(
         _ => &[],
     };
 
-    for &(u0, v0, u1, v1) in rects {
-        let ix0 = (x0 + u0 * dw).floor().max(0.0) as usize;
-        let ix1 = (x0 + u1 * dw).ceil().min(size as f32) as usize;
-        let iy0 = (y0 + v0 * dh).floor().max(0.0) as usize;
-        let iy1 = (y0 + v1 * dh).ceil().min(size as f32) as usize;
-        for py in iy0..iy1 {
-            for px in ix0..ix1 {
-                mask[py * size + px] = 1;
+    // Per-digit outer corner chamfers: (top_left, top_right, bottom_left, bottom_right)
+    let (ch_tl, ch_tr, ch_bl, ch_br) = match digit {
+        0 => (true, true, true, true),
+        1 => (true, false, false, false),
+        2 => (true, true, false, false),
+        3 => (true, true, true, true),
+        4 => (true, false, false, false),
+        5 => (false, false, true, true),
+        6 => (true, true, true, true),
+        7 => (false, true, false, false),
+        8 => (true, true, true, true),
+        9 => (true, true, true, true),
+        _ => (false, false, false, false),
+    };
+
+    let ix0 = x0.floor().max(0.0) as usize;
+    let ix1 = (x0 + dw).ceil().min(size as f32) as usize;
+    let iy0 = y0.floor().max(0.0) as usize;
+    let iy1 = (y0 + dh).ceil().min(size as f32) as usize;
+
+    for py in iy0..iy1 {
+        let v = ((py as f32 + 0.5) - y0) / dh;
+        if !(0.0..=1.0).contains(&v) {
+            continue;
+        }
+        for px in ix0..ix1 {
+            let u = ((px as f32 + 0.5) - x0) / dw;
+            if !(0.0..=1.0).contains(&u) {
+                continue;
             }
+            if !rects
+                .iter()
+                .any(|&(u0, v0, u1, v1)| u >= u0 && u <= u1 && v >= v0 && v <= v1)
+            {
+                continue;
+            }
+            // Outer 45-degree athletic corner chamfers
+            if (ch_tl && u + v < c)
+                || (ch_tr && (1.0 - u) + v < c)
+                || (ch_bl && u + (1.0 - v) < c)
+                || (ch_br && (1.0 - u) + (1.0 - v) < c)
+            {
+                continue;
+            }
+            // Subtle varsity waist notch on 3 and 8 for unmistakable athletic silhouette
+            if matches!(digit, 3 | 8) && (v - 0.50).abs() < 0.08 {
+                let notch = 0.08 - (v - 0.50).abs();
+                if (1.0 - u) < notch || (digit == 8 && u < notch) {
+                    continue;
+                }
+            }
+            // Mid-bend chamfers on 2, 5, 6, 9
+            if digit == 2 && (1.0 - u) + (0.63 - v).max(0.0) < 0.11 && v > 0.45 && v < 0.63 {
+                continue;
+            }
+            if matches!(digit, 5 | 6) && (1.0 - u) + (v - 0.39).max(0.0) < 0.11 && v > 0.39 && v < 0.55 {
+                continue;
+            }
+            if digit == 9 && u + (0.63 - v).max(0.0) < 0.11 && v > 0.45 && v < 0.63 {
+                continue;
+            }
+            mask[py * size + px] = 1;
         }
     }
 }
@@ -601,21 +710,21 @@ fn get_or_create_jersey_number_material(
         return existing.clone();
     }
 
-    let size: usize = 128;
+    let size: usize = 256;
     let mut mask = vec![0u8; size * size];
     let n = jersey % 100;
     if n < 10 {
-        stamp_varsity_digit(&mut mask, size, n, 36.0, 16.0, 56.0, 96.0);
+        stamp_varsity_digit(&mut mask, size, n, 76.0, 20.0, 104.0, 216.0);
     } else {
-        stamp_varsity_digit(&mut mask, size, n / 10, 12.0, 16.0, 48.0, 96.0);
-        stamp_varsity_digit(&mut mask, size, n % 10, 68.0, 16.0, 48.0, 96.0);
+        stamp_varsity_digit(&mut mask, size, n / 10, 28.0, 20.0, 92.0, 216.0);
+        stamp_varsity_digit(&mut mask, size, n % 10, 136.0, 20.0, 92.0, 216.0);
     }
 
     let uniforms = visuals.uniforms(team);
     let (fill_rgba, trim_rgba) = (uniforms.numeral_fill, uniforms.numeral_trim);
 
     let mut pixels = vec![0u8; size * size * 4];
-    let rad: i32 = 3;
+    let rad: i32 = 6;
     for y in 0..size {
         for x in 0..size {
             let idx = (y * size + x) * 4;
@@ -667,8 +776,9 @@ fn get_or_create_jersey_number_material(
     let mat_handle = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         base_color_texture: Some(img_handle),
-        alpha_mode: AlphaMode::Mask(0.35),
-        perceptual_roughness: 0.58,
+        alpha_mode: AlphaMode::Mask(0.40),
+        perceptual_roughness: 0.72,
+        reflectance: 0.25,
         cull_mode: None,
         ..default()
     });
@@ -753,36 +863,36 @@ pub fn setup_spawned_player_rigs(
         };
 
         // Sync baked PBR normal maps from loaded glTF materials onto BOTH Home & Away team materials once!
+        // Bevy's glTF loader only populates `uv_transform` from `baseColorTexture`, not `normalTexture`,
+        // so we explicitly tile the fine woven fabric normal maps and leave smooth `JerseyAccent` untextured.
         if !visuals.uniform_pbr_synced {
             let mut synced_any = false;
             for desc in children_query.iter_descendants(rig_root) {
                 if let Ok((mat_name, mat)) = mesh_mats.get(desc) {
-                    let norm_copy = materials.get(&mat.0).and_then(|m| {
-                        m.normal_map_texture
-                            .clone()
-                            .map(|tex| (tex, m.uv_transform))
-                    });
-                    if let Some((norm_tex, uv_tf)) = norm_copy {
-                        let targets = match mat_name.0.as_str() {
+                    let norm_copy = materials
+                        .get(&mat.0)
+                        .and_then(|m| m.normal_map_texture.clone());
+                    if let Some(norm_tex) = norm_copy {
+                        let target_spec = match mat_name.0.as_str() {
                             "Jersey" => Some((
                                 visuals.home_uniform.jersey.clone(),
                                 visuals.away_uniform.jersey.clone(),
-                            )),
-                            "JerseyAccent" => Some((
-                                visuals.home_uniform.accent.clone(),
-                                visuals.away_uniform.accent.clone(),
+                                8.0_f32,
                             )),
                             "Pants" => Some((
                                 visuals.home_uniform.pants.clone(),
                                 visuals.away_uniform.pants.clone(),
+                                10.0_f32,
                             )),
                             "Socks" => Some((
                                 visuals.home_uniform.socks.clone(),
                                 visuals.away_uniform.socks.clone(),
+                                12.0_f32,
                             )),
                             _ => None,
                         };
-                        if let Some((h_th, a_th)) = targets {
+                        if let Some((h_th, a_th, uv_tile)) = target_spec {
+                            let uv_tf = bevy::math::Affine2::from_scale(Vec2::splat(uv_tile));
                             for th in [h_th, a_th] {
                                 if let Some(mut target_mat) = materials.get_mut(&th) {
                                     target_mat.normal_map_texture = Some(norm_tex.clone());
@@ -967,6 +1077,7 @@ pub fn drive_player_animations(
     visuals: Res<PlayerVisualAssets>,
     ball_state: Option<Res<BallState>>,
     throw_charge: Option<Res<ThrowChargeState>>,
+    kick_meter: Option<Res<KickMeterState>>,
     ball_tf_q: Query<&Transform, (With<Football>, Without<FootballPlayer>)>,
     players: Query<(
         &Transform,
@@ -987,16 +1098,17 @@ pub fn drive_player_animations(
 
     let is_presnap = *phase.get() == PlayPhase::PreSnap;
     let is_live = *phase.get() == PlayPhase::LivePlay;
-    let (possession, los_yd, is_kickoff) = match_state
+    let (possession, los_yd, is_kickoff, is_kick_snap) = match_state
         .as_deref()
         .map(|ms| {
             (
                 ms.rules.possession,
                 ms.rules.line_of_scrimmage_yd,
                 matches!(ms.rules.snap_kind, SnapKind::Kickoff { .. }),
+                ms.rules.snap_kind.is_kick_play(),
             )
         })
-        .unwrap_or((TeamSide::Home, 25.0, false));
+        .unwrap_or((TeamSide::Home, 25.0, false, false));
     let carrier_entity = ball_state.as_deref().and_then(|bs| match *bs {
         BallState::Held(e) | BallState::HeldAfterWhistle(e) => Some(e),
         _ => None,
@@ -1040,6 +1152,29 @@ pub fn drive_player_animations(
             && !matches!(player.assignment, PlayAssignment::Holder);
         let is_winding_up =
             is_live && is_carrier && (is_charging_throw || player.ai_throw_windup_timer > 0.0);
+        let is_holder_kneeling = matches!(player.assignment, PlayAssignment::Holder)
+            && player.team == possession
+            && (is_settled_presnap
+                || (is_live
+                    && (kick_meter
+                        .as_deref()
+                        .is_some_and(|km| km.pending_kick.is_some())
+                        || matches!(
+                            ball_state.as_deref(),
+                            Some(BallState::KickInFlight {
+                                kind: crate::kicking::KickKind::FieldGoal
+                                    | crate::kicking::KickKind::ExtraPoint,
+                                flight_time,
+                                ..
+                            }) if *flight_time < 0.48
+                        ))));
+        let is_kicking_windup = is_settled_presnap
+            && is_kick_snap
+            && player.team == possession
+            && matches!(player.assignment, PlayAssignment::Kicker { is_punt: true })
+            && kick_meter
+                .as_deref()
+                .is_some_and(|km| km.pending_kick.is_none() && (km.charging || km.ai_timer <= 0.52));
         let in_qb_pocket = is_live
             && is_qb_pocket_mode(
                 player,
@@ -1108,8 +1243,9 @@ pub fn drive_player_animations(
             && player.position.is_offensive_line()
             && matches!(player.assignment, PlayAssignment::PassBlock { .. })
             && !player.is_engaged_blocking
-            && local_fwd < -0.25
-            && horiz_speed > 0.35;
+            && player.trench_action == TrenchActionKind::None
+            && local_fwd < 0.35
+            && horiz_speed > 0.25;
         let is_db_backpedal = is_live
             && matches!(
                 player.position.group(),
@@ -1118,6 +1254,28 @@ pub fn drive_player_animations(
             && !is_carrier
             && local_fwd < -0.65
             && horiz_speed > 0.8;
+
+        // Map explicit trench-combat action (Punch, Mirror, Anchor, RunDrive, Reach, Bull, HandFight, Swim, Rip, Spin, Stagger)
+        let trench_anim_override = if is_live {
+            match player.trench_action {
+                TrenchActionKind::OlPassPunch => Some(PlayerAnimKind::OlPassPunch),
+                TrenchActionKind::OlPassMirror => Some(PlayerAnimKind::OlPassMirror),
+                TrenchActionKind::OlAnchorRecoil => Some(PlayerAnimKind::OlAnchorRecoil),
+                TrenchActionKind::OlRunDrive => Some(PlayerAnimKind::OlRunDrive),
+                TrenchActionKind::OlReachBlock => Some(PlayerAnimKind::OlReachBlock),
+                TrenchActionKind::DlBullRush => Some(PlayerAnimKind::DlBullRush),
+                TrenchActionKind::DlHandFight => Some(PlayerAnimKind::DlHandFight),
+                TrenchActionKind::DlSwimLeft => Some(PlayerAnimKind::DlSwimLeft),
+                TrenchActionKind::DlSwimRight => Some(PlayerAnimKind::DlSwimRight),
+                TrenchActionKind::DlRipLeft => Some(PlayerAnimKind::DlRipLeft),
+                TrenchActionKind::DlRipRight => Some(PlayerAnimKind::DlRipRight),
+                TrenchActionKind::DlSpinMove => Some(PlayerAnimKind::DlSpinMove),
+                TrenchActionKind::Staggered => Some(PlayerAnimKind::TrenchStagger),
+                TrenchActionKind::None => None,
+            }
+        } else {
+            None
+        };
 
         let desired = if player.getup_timer > 0.0 {
             PlayerAnimKind::GetUp
@@ -1128,6 +1286,10 @@ pub fn drive_player_animations(
             }
         } else if player.kick_anim_timer > 0.0 {
             PlayerAnimKind::Kick
+        } else if is_kicking_windup {
+            PlayerAnimKind::KickWindup
+        } else if is_holder_kneeling {
+            PlayerAnimKind::HolderKneel
         } else if player.throw_release_timer > 0.0 {
             PlayerAnimKind::ThrowRelease
         } else if let Some(trench_anim) = presnap_trench_stance {
@@ -1142,8 +1304,17 @@ pub fn drive_player_animations(
             PlayerAnimKind::CatchReach
         } else if player.is_wrapping_carrier {
             PlayerAnimKind::TackleWrap
+        } else if let Some(ta) = trench_anim_override {
+            ta
+        } else if is_live && player.stagger_timer > 0.0 && !is_carrier {
+            PlayerAnimKind::TrenchStagger
         } else if player.is_engaged_blocking {
-            PlayerAnimKind::BlockEngage
+            // Fallback if engaged without an explicit trench action (e.g. downfield WR/DB block)
+            if player.team == possession {
+                PlayerAnimKind::OlPassMirror
+            } else {
+                PlayerAnimKind::DlHandFight
+            }
         } else if in_qb_pocket {
             // Tom Brady directional pocket footwork with high-and-tight two-hand ball carriage!
             select_qb_pocket_anim(player.facing_yaw, horiz_vel)
@@ -1172,10 +1343,24 @@ pub fn drive_player_animations(
                     | PlayerAnimKind::ThrowRelease
                     | PlayerAnimKind::TackleDive
                     | PlayerAnimKind::CatchDive
-                    | PlayerAnimKind::GetUp => 55,
+                    | PlayerAnimKind::GetUp
+                    | PlayerAnimKind::OlPassPunch
+                    | PlayerAnimKind::DlSwimLeft
+                    | PlayerAnimKind::DlSwimRight
+                    | PlayerAnimKind::DlRipLeft
+                    | PlayerAnimKind::DlRipRight
+                    | PlayerAnimKind::DlSpinMove
+                    | PlayerAnimKind::TrenchStagger => 50,
                     PlayerAnimKind::CatchReach
                     | PlayerAnimKind::TackleWrap
-                    | PlayerAnimKind::ThrowWindup => 85,
+                    | PlayerAnimKind::ThrowWindup
+                    | PlayerAnimKind::KickWindup
+                    | PlayerAnimKind::OlAnchorRecoil
+                    | PlayerAnimKind::OlRunDrive
+                    | PlayerAnimKind::OlReachBlock
+                    | PlayerAnimKind::DlBullRush
+                    | PlayerAnimKind::DlHandFight
+                    | PlayerAnimKind::OlPassMirror => 80,
                     PlayerAnimKind::QbPocketStepUp
                     | PlayerAnimKind::QbDropback
                     | PlayerAnimKind::QbPocketSlideL
@@ -1183,21 +1368,47 @@ pub fn drive_player_animations(
                     | PlayerAnimKind::QbPocketIdle
                     | PlayerAnimKind::DbBackpedal
                     | PlayerAnimKind::PassSetLeft
-                    | PlayerAnimKind::PassSetRight => 105,
-                    _ => 150,
+                    | PlayerAnimKind::PassSetRight => 100,
+                    _ => 140,
                 };
                 let active =
                     transitions.play(&mut anim_player, node_idx, Duration::from_millis(blend_ms));
-                if !matches!(
+                let is_oneshot = matches!(
                     desired,
-                    PlayerAnimKind::Kick
+                    PlayerAnimKind::KickWindup
+                        | PlayerAnimKind::Kick
                         | PlayerAnimKind::ThrowWindup
                         | PlayerAnimKind::ThrowRelease
                         | PlayerAnimKind::TackleDive
                         | PlayerAnimKind::CatchDive
                         | PlayerAnimKind::GetUp
-                ) {
+                        | PlayerAnimKind::OlPassPunch
+                        | PlayerAnimKind::DlSwimLeft
+                        | PlayerAnimKind::DlSwimRight
+                        | PlayerAnimKind::DlRipLeft
+                        | PlayerAnimKind::DlRipRight
+                        | PlayerAnimKind::DlSpinMove
+                        | PlayerAnimKind::TrenchStagger
+                );
+                if !is_oneshot {
                     active.repeat();
+                    // Desynchronize looping trench cycles organically so 5 OL & 4 DL never move in robotic unison!
+                    if matches!(
+                        desired,
+                        PlayerAnimKind::OlPassMirror
+                            | PlayerAnimKind::OlAnchorRecoil
+                            | PlayerAnimKind::OlRunDrive
+                            | PlayerAnimKind::OlReachBlock
+                            | PlayerAnimKind::DlBullRush
+                            | PlayerAnimKind::DlHandFight
+                            | PlayerAnimKind::PassSetLeft
+                            | PlayerAnimKind::PassSetRight
+                    ) {
+                        let phase_seed = (player.slot_index as f32 * 0.17
+                            + if player.team == TeamSide::Away { 0.29 } else { 0.0 })
+                            % 0.52;
+                        active.seek_to(phase_seed);
+                    }
                 }
                 binding.current = Some(desired);
             }
@@ -1213,14 +1424,33 @@ pub fn drive_player_animations(
                         }
                         PlayerAnimKind::DbBackpedal => (horiz_speed / 4.2).clamp(0.80, 1.50),
                         PlayerAnimKind::PassSetLeft | PlayerAnimKind::PassSetRight => {
-                            (horiz_speed / 2.6).clamp(0.85, 1.55)
+                            (horiz_speed / 2.4).clamp(0.85, 1.55)
                         }
+                        PlayerAnimKind::OlRunDrive | PlayerAnimKind::DlBullRush => {
+                            (0.95 + horiz_speed * 0.14 + player.trench_leverage.abs() * 0.25)
+                                .clamp(0.85, 1.50)
+                        }
+                        PlayerAnimKind::OlPassMirror
+                        | PlayerAnimKind::OlAnchorRecoil
+                        | PlayerAnimKind::OlReachBlock
+                        | PlayerAnimKind::DlHandFight => {
+                            (0.92 + horiz_speed * 0.12).clamp(0.85, 1.40)
+                        }
+                        PlayerAnimKind::OlPassPunch
+                        | PlayerAnimKind::DlSwimLeft
+                        | PlayerAnimKind::DlSwimRight
+                        | PlayerAnimKind::DlRipLeft
+                        | PlayerAnimKind::DlRipRight
+                        | PlayerAnimKind::DlSpinMove
+                        | PlayerAnimKind::TrenchStagger => 1.12,
                         PlayerAnimKind::QbPocketStepUp => (horiz_speed / 3.4).clamp(0.85, 1.55),
                         PlayerAnimKind::QbDropback => (horiz_speed / 3.8).clamp(0.80, 1.45),
                         PlayerAnimKind::QbPocketSlideL | PlayerAnimKind::QbPocketSlideR => {
                             (horiz_speed / 3.2).clamp(0.80, 1.50)
                         }
                         PlayerAnimKind::ThrowWindup => 1.25,
+                        PlayerAnimKind::KickWindup => 1.15,
+                        PlayerAnimKind::Kick => 1.08,
                         PlayerAnimKind::ThrowRelease => 1.22,
                         PlayerAnimKind::GetUp => 1.15,
                         _ => 1.0,
@@ -1234,6 +1464,7 @@ pub fn drive_player_animations(
 
 pub fn update_player_indicators(
     phase: Res<State<PlayPhase>>,
+    pause_state: Option<Res<State<crate::replay::GamePauseState>>>,
     control: Res<ControlState>,
     ball_state: Option<Res<BallState>>,
     visuals: Res<PlayerVisualAssets>,
@@ -1243,7 +1474,10 @@ pub fn update_player_indicators(
         &mut MeshMaterial3d<StandardMaterial>,
     )>,
 ) {
-    if *phase.get() == PlayPhase::PlayCall {
+    let in_replay = pause_state
+        .as_deref()
+        .is_some_and(|ps| *ps.get() == crate::replay::GamePauseState::InstantReplay);
+    if *phase.get() == PlayPhase::PlayCall || in_replay {
         for (_, mut vis, _) in &mut rings {
             *vis = Visibility::Hidden;
         }
@@ -1273,13 +1507,20 @@ pub fn update_player_indicators(
 
 /// Hides the controlled player's visual rig root while in First-Person mode so helmet, eyes,
 /// head, and interior body geometry never clip into the camera, and restores it immediately in
-/// Third-Person / CoachCam or when switching players.
+/// Third-Person / CoachCam, during Instant Replay, or when switching players.
 pub fn update_first_person_head_visibility(
     rig: Res<CameraRig>,
     control: Res<ControlState>,
+    pause_state: Option<Res<State<crate::replay::GamePauseState>>>,
     mut player_rigs: Query<(&FirstPersonPlayerRig, &mut Visibility)>,
 ) {
-    let hidden_owner = if rig.mode == CameraMode::FirstPerson && !control.ai_takes_over_controlled {
+    let in_replay = pause_state
+        .as_deref()
+        .is_some_and(|ps| *ps.get() == crate::replay::GamePauseState::InstantReplay);
+    let hidden_owner = if !in_replay
+        && rig.mode == CameraMode::FirstPerson
+        && !control.ai_takes_over_controlled
+    {
         control.controlled
     } else {
         None
@@ -1339,21 +1580,126 @@ pub fn apply_procedural_motion_polish(
             continue;
         }
 
-        // 1. Athletic banking lean into cuts/turns (only while running/sprinting)
+        // 1. Athletic banking lean into cuts/turns & route-break hip-drop!
         let accel = (horiz_vel - motion.prev_vel) / dt;
         motion.prev_vel = horiz_vel;
+        let facing_fwd = Vec3::new(-player.facing_yaw.sin(), 0.0, -player.facing_yaw.cos());
         let facing_right = Vec3::new(player.facing_yaw.cos(), 0.0, -player.facing_yaw.sin());
         let lateral_accel = accel.dot(facing_right);
+        let fwd_accel = accel.dot(facing_fwd);
         let target_roll = if is_live && speed > 2.2 && !player.is_engaged_blocking {
             // Lean INTO the turn: accelerating right (+X) tilts top right (-Z roll around -Z fwd)
-            (-lateral_accel * 0.016 * (speed / 6.5).clamp(0.3, 1.15)).clamp(-0.21, 0.21)
+            (-lateral_accel * 0.017 * (speed / 6.5).clamp(0.3, 1.15)).clamp(-0.22, 0.22)
         } else {
             0.0
         };
         motion.bank_roll += (target_roll - motion.bank_roll) * (dt * 10.0).min(1.0);
+
+        // 1b. Procedural trench leverage pitch, pad-pop contact recoil, route-break hip dip & skill overlays!
+        let mut skill_root_rot = Quat::from_rotation_z(motion.bank_roll);
+        let mut skill_root_y_offset = 0.0_f32;
+
+        // Route-break hip drop when WRs/RBs brake sharply into a cut
+        if is_live && !player.is_engaged_blocking && speed > 2.4 && fwd_accel < -3.5 {
+            let cut_drop = ((-fwd_accel - 3.5) * 0.012).clamp(0.0, 0.075);
+            skill_root_y_offset -= cut_drop;
+        }
+
+        // Dynamic trench leverage lean: winner drives low & forward, loser braces back!
+        if is_live && player.is_engaged_blocking {
+            let lev_pitch = (-player.trench_leverage * 0.14).clamp(-0.14, 0.14);
+            skill_root_rot = Quat::from_rotation_x(lev_pitch) * skill_root_rot;
+            skill_root_y_offset -= player.trench_leverage.abs() * 0.03;
+        }
+
+        // Crisp pad-pop shock jolt on spine/chest when initial contact or punch lands!
+        if is_live && player.trench_impact_timer > 0.0 {
+            let imp_u = (player.trench_impact_timer / 0.18).clamp(0.0, 1.0);
+            let shock = (imp_u * std::f32::consts::PI).sin();
+            if let Some(spine_e) = bone_map.spine {
+                if let Ok(mut stf) = rig_and_bone_tfs.get_mut(spine_e) {
+                    stf.rotation = (stf.rotation * Quat::from_rotation_x(0.16 * shock)).normalize();
+                }
+            }
+            if let Some(chest_e) = bone_map.chest {
+                if let Ok(mut ctf) = rig_and_bone_tfs.get_mut(chest_e) {
+                    ctf.rotation = (ctf.rotation * Quat::from_rotation_x(0.14 * shock)).normalize();
+                }
+            }
+        }
+
+        if let Some(sk) = player.active_skill_move {
+            let dur = player.skill_move_duration.max(0.01);
+            let frac = (1.0 - (player.skill_move_timer / dur)).clamp(0.0, 1.0);
+            let envelope = (frac * std::f32::consts::PI).sin();
+            match sk {
+                crate::player::SkillMoveKind::Spin => {
+                    skill_root_rot =
+                        Quat::from_rotation_y(frac * std::f32::consts::TAU) * skill_root_rot;
+                }
+                crate::player::SkillMoveKind::JukeLeft => {
+                    skill_root_rot = Quat::from_rotation_z(0.36 * envelope)
+                        * Quat::from_rotation_y(0.24 * envelope);
+                    skill_root_y_offset -= 0.10 * envelope;
+                }
+                crate::player::SkillMoveKind::JukeRight => {
+                    skill_root_rot = Quat::from_rotation_z(-0.36 * envelope)
+                        * Quat::from_rotation_y(-0.24 * envelope);
+                    skill_root_y_offset -= 0.10 * envelope;
+                }
+                crate::player::SkillMoveKind::Truck => {
+                    skill_root_rot =
+                        Quat::from_rotation_x(-0.34 * envelope) * skill_root_rot;
+                    skill_root_y_offset -= 0.08 * envelope;
+                }
+                crate::player::SkillMoveKind::HitStick => {
+                    skill_root_rot =
+                        Quat::from_rotation_x(-0.48 * envelope) * skill_root_rot;
+                    skill_root_y_offset -= 0.12 * envelope;
+                }
+                crate::player::SkillMoveKind::QbSlide => {
+                    // Feet-first baseball slide recline!
+                    let slide_env = (frac * 1.6).min(1.0);
+                    skill_root_rot = Quat::from_rotation_x(1.05 * slide_env);
+                    skill_root_y_offset = -0.52 * slide_env;
+                }
+                crate::player::SkillMoveKind::StiffArm => {
+                    skill_root_rot = Quat::from_rotation_y(-0.28 * envelope) * skill_root_rot;
+                    if let Some(arm_e) = bone_map.upper_arm_r {
+                        if let Ok(mut atf) = rig_and_bone_tfs.get_mut(arm_e) {
+                            atf.rotation =
+                                (atf.rotation * Quat::from_rotation_x(-1.15 * envelope)).normalize();
+                        }
+                    }
+                    if let Some(fore_e) = bone_map.lower_arm_r {
+                        if let Ok(mut ftf) = rig_and_bone_tfs.get_mut(fore_e) {
+                            ftf.rotation =
+                                (ftf.rotation * Quat::from_rotation_x(0.45 * envelope)).normalize();
+                        }
+                    }
+                }
+                // Pass-rush moves now play full-body 30 FPS skeletal animations (`DlSwim*`, `DlRip*`, `DlSpinMove`, `DlBullRush`)!
+                crate::player::SkillMoveKind::PassRushBull
+                | crate::player::SkillMoveKind::PassRushSwimLeft
+                | crate::player::SkillMoveKind::PassRushSwimRight
+                | crate::player::SkillMoveKind::PassRushRipLeft
+                | crate::player::SkillMoveKind::PassRushRipRight
+                | crate::player::SkillMoveKind::PassRushSpin => {}
+                crate::player::SkillMoveKind::StripAttempt => {
+                    if let Some(arm_e) = bone_map.upper_arm_r {
+                        if let Ok(mut atf) = rig_and_bone_tfs.get_mut(arm_e) {
+                            atf.rotation =
+                                (atf.rotation * Quat::from_rotation_x(-0.95 * envelope)).normalize();
+                        }
+                    }
+                }
+            }
+        }
         if let Some(rig_root) = bone_map.rig_root {
             if let Ok(mut rtf) = rig_and_bone_tfs.get_mut(rig_root) {
-                rtf.rotation = Quat::from_rotation_z(motion.bank_roll);
+                rtf.rotation = skill_root_rot;
+                let base_y = -(1.88 * player.build_scale.y * 0.5);
+                rtf.translation.y = base_y + skill_root_y_offset;
             }
         }
 
@@ -1482,5 +1828,28 @@ mod tests {
             select_presnap_lineman_anim(Position::Te, &run_blk, home_yaw, -2.5, true),
             None
         );
+    }
+
+    #[test]
+    fn glb_contains_all_43_player_animations_by_exact_name() {
+        let glb_path = if std::path::Path::new("assets/models/player.glb").exists() {
+            "assets/models/player.glb"
+        } else {
+            "../../assets/models/player.glb"
+        };
+        let bytes = std::fs::read(glb_path).expect("assets/models/player.glb must exist");
+        assert!(bytes.len() > 20 && &bytes[0..4] == b"glTF");
+        let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[16..20], b"JSON");
+        let json_str = std::str::from_utf8(&bytes[20..20 + json_len]).unwrap();
+
+        for (kind, name) in PlayerAnimKind::ALL {
+            let needle = format!("\"name\":\"{name}\"");
+            assert!(
+                json_str.contains(&needle),
+                "player.glb is missing animation clip {name:?} for {kind:?}"
+            );
+        }
+        assert_eq!(PlayerAnimKind::ALL.len(), 43);
     }
 }

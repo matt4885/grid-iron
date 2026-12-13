@@ -18,6 +18,8 @@ use crate::player::ragdoll::{ActiveRagdoll, RagdollPart};
 use crate::player::{
     horizontal_dir_to_yaw, ControlState, FootballPlayer, PlayPhase, RagdollBoneMap,
 };
+use crate::replay::{GamePauseState, ReplayCameraAngle, ReplayPlaybackState};
+use crate::settings::GameSettings;
 
 pub struct CameraPlugin;
 
@@ -383,6 +385,7 @@ fn spawn_main_camera(
 fn update_first_person_wrist_coach_arm(
     time: Res<Time>,
     phase: Res<State<PlayPhase>>,
+    pause_state: Option<Res<State<GamePauseState>>>,
     match_state: Res<MatchState>,
     rig: Res<CameraRig>,
     control: Res<ControlState>,
@@ -391,7 +394,11 @@ fn update_first_person_wrist_coach_arm(
     mut arm_root: Query<(&mut Visibility, &mut Transform), With<FirstPersonWristCoachRig>>,
     mut parts: Query<(&WristArmPart, &mut MeshMaterial3d<StandardMaterial>)>,
 ) {
-    let show = *phase.get() == PlayPhase::PlayCall
+    let in_replay = pause_state
+        .as_deref()
+        .is_some_and(|ps| *ps.get() == GamePauseState::InstantReplay);
+    let show = !in_replay
+        && *phase.get() == PlayPhase::PlayCall
         && rig.mode == CameraMode::FirstPerson
         && !control.ai_takes_over_controlled;
 
@@ -490,7 +497,11 @@ fn align_camera_on_presnap(
 
 fn update_camera_transform(
     time: Res<Time>,
+    real_time: Res<Time<Real>>,
     phase: Res<State<PlayPhase>>,
+    pause_state: Option<Res<State<GamePauseState>>>,
+    replay_playback: Option<Res<ReplayPlaybackState>>,
+    settings: Option<Res<GameSettings>>,
     match_state: Res<MatchState>,
     control: Res<ControlState>,
     mut rig: ResMut<CameraRig>,
@@ -531,22 +542,68 @@ fn update_camera_transform(
     };
     let dt = time.delta_secs();
 
-    // Dramatic panoramic SkyCam orbit inside the stadium bowl while on Match Setup screen
-    if *phase.get() == PlayPhase::MatchSetup {
+    // Instant Replay cinematic camera (driven by Real time while Virtual/Physics time are paused!)
+    if pause_state
+        .as_deref()
+        .is_some_and(|ps| *ps.get() == GamePauseState::InstantReplay)
+    {
+        if let Some(rp) = replay_playback.as_deref() {
+            let focus = rp.focus_ball_pos + Vec3::Y * 0.8;
+            let rdt = real_time.delta_secs();
+            let desired_pos = match rp.camera_angle {
+                ReplayCameraAngle::OrbitBall => {
+                    let yaw = rp.orbit_yaw;
+                    let pitch = rp.orbit_pitch.clamp(0.12, 1.1);
+                    let dist = rp.orbit_dist;
+                    focus
+                        + Vec3::new(
+                            yaw.cos() * pitch.cos() * dist,
+                            pitch.sin() * dist + 1.8,
+                            yaw.sin() * pitch.cos() * dist,
+                        )
+                }
+                ReplayCameraAngle::SidelineTv => Vec3::new(28.0, 11.5, focus.z - 2.0),
+                ReplayCameraAngle::EndzoneAll22 => {
+                    let dz = drive_direction(match_state.rules.possession);
+                    Vec3::new(focus.x * 0.4, 15.5, focus.z - dz * 24.0)
+                }
+                ReplayCameraAngle::FreeCam => rp.free_pos,
+            };
+            let blend = (rdt * 8.0).min(1.0);
+            cam_tf.translation = cam_tf.translation.lerp(desired_pos, blend);
+            cam_tf.look_at(focus, Vec3::Y);
+            if let Projection::Perspective(ref mut persp) = *projection {
+                persp.fov = 56.0_f32.to_radians();
+            }
+            return;
+        }
+    }
+
+    let fov_deg = settings.as_deref().map_or(65.0, |s| s.fov_deg);
+    let fov_offset_deg = fov_deg - 65.0;
+
+    // Dramatic panoramic SkyCam orbit inside the stadium bowl while on Match Setup / Season Hub
+    if matches!(*phase.get(), PlayPhase::MatchSetup | PlayPhase::SeasonHub) {
         let t = time.elapsed_secs() * 0.14;
         cam_tf.translation = Vec3::new(t.cos() * 26.0, 17.5, t.sin() * 44.0);
         cam_tf.look_at(Vec3::new(0.0, 5.5, 0.0), Vec3::Y);
+        if let Projection::Perspective(ref mut persp) = *projection {
+            persp.fov = persp
+                .fov
+                .lerp(fov_deg.clamp(55.0, 90.0).to_radians(), (dt * 10.0).min(1.0));
+        }
         return;
     }
 
     if let Projection::Perspective(ref mut persp) = *projection {
-        let target_fov = match rig.mode {
-            CameraMode::CoachCam => 55.0_f32.to_radians(),
-            CameraMode::FirstPerson if rig.aim_zoom => 52.0_f32.to_radians(),
-            _ if rig.aim_zoom => 48.0_f32.to_radians(),
-            CameraMode::FirstPerson => 76.0_f32.to_radians(),
-            CameraMode::ThirdPerson => 64.0_f32.to_radians(),
+        let base_fov_deg = match rig.mode {
+            CameraMode::CoachCam => 55.0,
+            CameraMode::FirstPerson if rig.aim_zoom => 52.0,
+            _ if rig.aim_zoom => 48.0,
+            CameraMode::FirstPerson => 76.0,
+            CameraMode::ThirdPerson => 64.0,
         };
+        let target_fov = (base_fov_deg + fov_offset_deg).clamp(38.0, 105.0).to_radians();
         persp.fov = persp.fov.lerp(target_fov, (dt * 10.0).min(1.0));
         persp.near = match rig.mode {
             CameraMode::FirstPerson => 0.06,

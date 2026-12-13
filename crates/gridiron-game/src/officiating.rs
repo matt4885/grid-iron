@@ -5,6 +5,7 @@ use rand::Rng;
 
 use crate::ball::GameLayer;
 use crate::field::MatchState;
+use crate::gamepad::GamepadFrameState;
 use crate::player::PlayPhase;
 
 pub struct OfficiatingPlugin;
@@ -180,6 +181,7 @@ fn spawn_3d_penalty_flags(
 fn handle_pending_penalty_decision(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
+    gp: Res<GamepadFrameState>,
     phase: Res<State<PlayPhase>>,
     mut match_state: ResMut<MatchState>,
     mut officiating: ResMut<OfficiatingState>,
@@ -193,9 +195,9 @@ fn handle_pending_penalty_decision(
     };
 
     pending.timeout_secs -= time.delta_secs();
-    let choice = if keys.just_pressed(KeyCode::Digit1) {
+    let choice = if keys.just_pressed(KeyCode::Digit1) || gp.south_just_pressed {
         Some(true)
-    } else if keys.just_pressed(KeyCode::Digit2) {
+    } else if keys.just_pressed(KeyCode::Digit2) || gp.east_just_pressed {
         Some(false)
     } else if pending.timeout_secs <= 0.0 {
         Some(pending.recommended_accept)
@@ -227,6 +229,13 @@ fn handle_pending_penalty_decision(
         let q_ev = match_state.rules.check_quarter_expiration_after_play();
         let raw_hl = match q_ev {
             ClockEvent::HalftimeReached => format!("{} — HALFTIME!", res.headline),
+            ClockEvent::OvertimeStarted(p) => {
+                if p <= 1 {
+                    format!("{} — OVERTIME!", res.headline)
+                } else {
+                    format!("{} — {p}OT!", res.headline)
+                }
+            }
             ClockEvent::GameEnded => format!("{} — FINAL!", res.headline),
             ClockEvent::QuarterEnded(q) => format!("{} — END OF Q{q}!", res.headline),
             _ => res.headline,

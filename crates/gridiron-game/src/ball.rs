@@ -46,7 +46,10 @@ impl Plugin for BallPlugin {
                 )
                     .chain(),
             )
-            .add_systems(Update, draw_throw_arc_preview);
+            .add_systems(
+                Update,
+                draw_throw_arc_preview.run_if(in_state(crate::replay::GamePauseState::Running)),
+            );
     }
 }
 
@@ -353,12 +356,13 @@ fn handle_throw_handoff_and_kick_messages(
 
     // Kick messages can arrive on the exact frame PreSnap -> LivePlay transitions
     for msg in kick_reader.read() {
-        // Trigger Kick animation on the kicking team's kicker/punter!
+        // Trigger Kick animation on the kicking team's kicker/punter if not already mid-strike!
         for (mut p, _) in &mut players {
             if p.team == match_state.rules.possession
                 && matches!(p.assignment, PlayAssignment::Kicker { .. })
+                && p.kick_anim_timer <= 0.05
             {
-                p.kick_anim_timer = 0.72;
+                p.kick_anim_timer = 0.65;
             }
         }
         ball_tf.translation = msg.launch_pos;
@@ -394,11 +398,13 @@ fn handle_throw_handoff_and_kick_messages(
         if *ball_state == BallState::Held(msg.from) {
             if let Ok((mut from_p, _)) = players.get_mut(msg.from) {
                 from_p.has_thrown_or_handed_off = true;
+                from_p.handoff_grace_timer = 0.85;
             }
-            if let Ok((to_p, to_tf)) = players.get(msg.to) {
+            if let Ok((mut to_p, to_tf)) = players.get_mut(msg.to) {
+                to_p.handoff_grace_timer = 0.85;
                 let (pos, rot) = carrier_hand_position(
                     to_tf,
-                    to_p,
+                    &to_p,
                     &bone_globals,
                     BallCarryMode::RunningCarry,
                 );
@@ -489,6 +495,7 @@ fn update_ball_physics_and_state(
     match_state: Res<MatchState>,
     wind: Res<WindState>,
     throw_charge: Res<ThrowChargeState>,
+    kick_meter: Option<Res<crate::kicking::KickMeterState>>,
     mut ball_state: ResMut<BallState>,
     mut flight_tracker: ResMut<BallFlightTracker>,
     mut play_dead_writer: MessageWriter<PlayDeadMessage>,
@@ -528,27 +535,33 @@ fn update_ball_physics_and_state(
                 commands.entity(ball_e).insert((RigidBody::Kinematic, Sensor));
             }
             *forces.linear_velocity_mut() = Vec3::ZERO;
-            let spot_back = match match_state.rules.snap_kind {
-                SnapKind::FieldGoal | SnapKind::ExtraPointKick => 7.0,
-                _ => 0.0,
-            };
             let los_z = offense_yard_to_z(
-                match_state.rules.line_of_scrimmage_yd - spot_back,
+                match_state.rules.line_of_scrimmage_yd,
                 match_state.rules.possession,
             );
-            ball_tf.translation = Vec3::new(0.0, 0.16, los_z);
-            ball_tf.rotation = if matches!(match_state.rules.snap_kind, SnapKind::Kickoff { .. } | SnapKind::FieldGoal | SnapKind::ExtraPointKick) {
-                Quat::from_rotation_x(std::f32::consts::FRAC_PI_2 * 0.85) // Standing upright on tee/hold!
+            if let Some(approach) = kick_meter
+                .as_deref()
+                .and_then(|km| km.pending_kick.as_ref())
+            {
+                let (pos, rot) = crate::kicking::compute_kick_approach_ball_pose(approach, los_z);
+                ball_tf.translation = pos;
+                ball_tf.rotation = rot;
+            } else if matches!(match_state.rules.snap_kind, SnapKind::Kickoff { .. }) {
+                // Seated upright inside the 3D kickoff tee at the kickoff yard line!
+                ball_tf.translation = Vec3::new(0.0, 0.195, los_z);
+                ball_tf.rotation = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2 * 0.88);
             } else {
-                Quat::IDENTITY
-            };
+                // Scrimmage, Field Goal, Extra Point & Punt: ball rests on the Line of Scrimmage
+                // right under the Center / Long Snapper until snapped!
+                ball_tf.translation = Vec3::new(0.0, 0.14, los_z);
+                ball_tf.rotation = Quat::IDENTITY;
+            }
         }
         BallState::Snapped { target_qb, elapsed } => {
             if *rb != RigidBody::Kinematic {
                 commands.entity(ball_e).insert((RigidBody::Kinematic, Sensor));
             }
             let next_t = elapsed + dt;
-            let snap_duration = 0.24;
             if let Ok((qb_p, _, qb_tf, _)) = players.get(target_qb) {
                 let start = Vec3::new(
                     0.0,
@@ -564,6 +577,9 @@ fn update_ball_physics_and_state(
                     &bone_globals,
                     BallCarryMode::QbPocketTwoHand,
                 );
+                // Authentic NFL snap flight time (~0.14s under center, ~0.32–0.36s shotgun)
+                let snap_dist = Vec2::new(end.x - start.x, end.z - start.z).length();
+                let snap_duration = (snap_dist / 14.0).clamp(0.14, 0.36);
                 let u = (next_t / snap_duration).clamp(0.0, 1.0);
                 let arc_y = (u * std::f32::consts::PI).sin() * 0.45;
                 ball_tf.translation = start.lerp(end, u) + Vec3::Y * arc_y;
@@ -1363,6 +1379,7 @@ fn check_catches_kicks_and_fumbles(
     mut stat_tracker: ResMut<LivePlayStatTracker>,
     mut ball_state: ResMut<BallState>,
     mut flight_tracker: ResMut<BallFlightTracker>,
+    mut st_live: ResMut<crate::kicking::SpecialTeamsLiveState>,
     mut control: ResMut<ControlState>,
     mut play_dead_writer: MessageWriter<PlayDeadMessage>,
     mut off_writer: MessageWriter<OfficiatingEventMessage>,
@@ -1483,11 +1500,64 @@ fn check_catches_kicks_and_fumbles(
                 rp.turnover_gain_kind = TurnoverGainKind::None;
             }
 
+            if kind == KickKind::Kickoff && st_live.is_onside_kick {
+                st_live.touched_by_receiving = true;
+                let off_yd = z_to_offense_yard(ball_pos.z, kicking_team);
+                *ball_state = BallState::HeldAfterWhistle(ret_e);
+                play_dead_writer.write(PlayDeadMessage {
+                    outcome: PlayOutcome::OnsideKickRecovered {
+                        recovering_team: receiving_team,
+                        offense_yard: off_yd,
+                        touched_by_receiving: true,
+                    },
+                });
+                return;
+            }
+
+            if !bounced && st_live.fair_catch_signaled {
+                *ball_state = BallState::HeldAfterWhistle(ret_e);
+                play_dead_writer.write(PlayDeadMessage {
+                    outcome: PlayOutcome::FairCatchAt {
+                        receiving_offense_yard: own_yd.clamp(1.0, 99.0),
+                    },
+                });
+                return;
+            }
+
             // Hand control to the returner only if Auto-Switch is enabled and user controls the receiving team
             if control.auto_switch_to_receiver && control.controls_team(receiving_team) {
                 control.controlled = Some(ret_e);
             }
             return;
+        }
+
+        // Onside Kick recovery by Kicking Team (NFL 10-yard rule enforced by rules.rs!)
+        if kind == KickKind::Kickoff && st_live.is_onside_kick && (bounced || flight_time > 0.70) {
+            if let Some((rec_e, _)) = players
+                .iter()
+                .filter(|(_, p, _, _, _)| p.team == kicking_team && !p.knocked_down)
+                .map(|(e, _, _, tf, _)| {
+                    let ref_pt = Vec3::new(tf.translation.x, tf.translation.y * 0.55, tf.translation.z);
+                    (e, ref_pt.distance(ball_pos))
+                })
+                .filter(|(_, d)| *d < 1.55)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+            {
+                let off_yd = z_to_offense_yard(ball_pos.z, kicking_team);
+                commands.entity(ball_e).insert((RigidBody::Kinematic, Sensor));
+                ball_vel.0 = Vec3::ZERO;
+                ball_ang_vel.0 = Vec3::ZERO;
+                flight_tracker.clear();
+                *ball_state = BallState::HeldAfterWhistle(rec_e);
+                play_dead_writer.write(PlayDeadMessage {
+                    outcome: PlayOutcome::OnsideKickRecovered {
+                        recovering_team: kicking_team,
+                        offense_yard: off_yd,
+                        touched_by_receiving: st_live.touched_by_receiving,
+                    },
+                });
+                return;
+            }
         }
 
         // Kicking team downing / stopping a bounced rolling punt right at the spot!

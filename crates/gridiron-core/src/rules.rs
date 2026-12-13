@@ -135,6 +135,49 @@ impl TimeOfDayPreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OvertimeRuleMode {
+    /// Regular season & default exhibition: tied games at the end of Q4 end in a tie.
+    #[default]
+    TiesAllowed,
+    /// Playoffs / PGFL Championship Bowl (or optional exhibition OT): unlimited modified
+    /// sudden-death overtime until a winner is decided.
+    PlayoffOvertime,
+}
+
+impl OvertimeRuleMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            OvertimeRuleMode::TiesAllowed => "TIES ALLOWED",
+            OvertimeRuleMode::PlayoffOvertime => "OVERTIME ON",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            OvertimeRuleMode::TiesAllowed => OvertimeRuleMode::PlayoffOvertime,
+            OvertimeRuleMode::PlayoffOvertime => OvertimeRuleMode::TiesAllowed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OvertimePhase {
+    /// Opening possession of overtime (both teams are guaranteed a possession unless opening safety).
+    FirstPossession { opening_team: TeamSide },
+    /// Second team's answering possession.
+    SecondPossession { second_team: TeamSide },
+    /// Both teams have possessed — next score wins immediately!
+    SuddenDeath,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OvertimeState {
+    pub period: u8,
+    pub phase: OvertimePhase,
+    pub kickoff_pending: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MatchConfig {
     pub length: GameLengthPreset,
@@ -145,6 +188,8 @@ pub struct MatchConfig {
     pub rulebook: crate::RulebookConfig,
     pub opening_kicker: TeamSide,
     pub timeouts_per_half: u8,
+    #[serde(default)]
+    pub overtime_mode: OvertimeRuleMode,
 }
 
 impl Default for MatchConfig {
@@ -158,6 +203,7 @@ impl Default for MatchConfig {
             rulebook: crate::RulebookConfig::default(),
             opening_kicker: TeamSide::Home,
             timeouts_per_half: 3,
+            overtime_mode: OvertimeRuleMode::TiesAllowed,
         }
     }
 }
@@ -228,6 +274,7 @@ pub enum ClockEvent {
     TwoMinuteWarning,
     QuarterEnded(u8),
     HalftimeReached,
+    OvertimeStarted(u8),
     GameEnded,
     PlayClockExpired,
 }
@@ -276,6 +323,7 @@ impl MatchClock {
                 let q4_window = (qtr_len_secs * 0.60).min(300.0);
                 self.quarter_secs <= q4_window
             }
+            q if q >= 5 => self.quarter_secs <= Self::two_minute_mark_secs(qtr_len_secs),
             _ => false,
         }
     }
@@ -284,7 +332,13 @@ impl MatchClock {
         let total = self.quarter_secs.ceil().max(0.0) as u32;
         let mins = total / 60;
         let secs = total % 60;
-        format!("Q{} {:02}:{:02}", self.quarter, mins, secs)
+        if self.quarter == 5 {
+            format!("OT {:02}:{:02}", mins, secs)
+        } else if self.quarter > 5 {
+            format!("{}OT {:02}:{:02}", self.quarter - 4, mins, secs)
+        } else {
+            format!("Q{} {:02}:{:02}", self.quarter, mins, secs)
+        }
     }
 
     pub fn format_play_clock(&self) -> String {
@@ -296,6 +350,8 @@ impl MatchClock {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PlayOutcome {
     TackledAt { offense_yard: f32 },
+    /// Quarterback tackled at or behind the line of scrimmage before throwing or handing off.
+    SackedAt { offense_yard: f32 },
     OutOfBoundsAt { offense_yard: f32 },
     IncompletePass,
     Touchdown,
@@ -314,7 +370,19 @@ pub enum PlayOutcome {
     Touchback,
     /// Receiving team downed during kickoff/punt return at their own offense-relative yard line.
     KickReturnDownAt { receiving_offense_yard: f32 },
+    /// Receiving team signaled fair catch and cleanly fielded a punt/kickoff.
+    FairCatchAt { receiving_offense_yard: f32 },
+    /// Onside kick recovered by either team, tracking whether it traveled >=10 yards or was touched by receivers.
+    OnsideKickRecovered {
+        recovering_team: TeamSide,
+        offense_yard: f32,
+        touched_by_receiving: bool,
+    },
     KickReturnTouchdown,
+    /// Intentional QB spike to stop the clock immediately after the snap.
+    QbSpike,
+    /// Victory formation kneel-down losing 1 yard while keeping the game clock running.
+    VictoryKneel { offense_yard: f32 },
     FieldGoalGood,
     FieldGoalMissed,
     ExtraPointGood,
@@ -348,6 +416,10 @@ pub struct GameRulesState {
     pub home_score: u32,
     pub away_score: u32,
     pub clock: MatchClock,
+    #[serde(default)]
+    pub overtime: Option<OvertimeState>,
+    #[serde(default)]
+    pub kickoff_is_onside: bool,
 }
 
 impl Default for GameRulesState {
@@ -375,6 +447,21 @@ impl GameRulesState {
             home_score: 0,
             away_score: 0,
             clock,
+            overtime: None,
+            kickoff_is_onside: false,
+        }
+    }
+
+    pub fn is_overtime(&self) -> bool {
+        self.overtime.is_some() || self.clock.quarter >= 5
+    }
+
+    pub fn toggle_onside_kick(&mut self) -> bool {
+        if matches!(self.snap_kind, SnapKind::Kickoff { .. }) {
+            self.kickoff_is_onside = !self.kickoff_is_onside;
+            true
+        } else {
+            false
         }
     }
 
@@ -580,9 +667,50 @@ impl GameRulesState {
                 self.clock.play_clock_secs = self.config.length.play_clock_secs();
                 ClockEvent::QuarterEnded(3)
             }
+            4 => {
+                if self.home_score == self.away_score
+                    && self.config.overtime_mode == OvertimeRuleMode::PlayoffOvertime
+                {
+                    let opening_kicker = self.config.opening_kicker;
+                    let opening_team = opening_kicker.opponent();
+                    self.clock.quarter = 5;
+                    self.clock.quarter_secs = self.config.length.quarter_secs().min(600.0);
+                    self.clock.play_clock_secs = self.config.length.play_clock_secs();
+                    self.clock.home_timeouts = 2;
+                    self.clock.away_timeouts = 2;
+                    self.overtime = Some(OvertimeState {
+                        period: 1,
+                        phase: OvertimePhase::FirstPossession { opening_team },
+                        kickoff_pending: true,
+                    });
+                    self.setup_kickoff(opening_kicker, 35.0);
+                    ClockEvent::OvertimeStarted(1)
+                } else {
+                    self.snap_kind = SnapKind::GameOver;
+                    ClockEvent::GameEnded
+                }
+            }
             _ => {
-                self.snap_kind = SnapKind::GameOver;
-                ClockEvent::GameEnded
+                // Playoff OT period expired: end only if someone leads AND both teams have possessed
+                // (or in SuddenDeath). Otherwise roll into the next OT period preserving field state!
+                let can_end_now = self.home_score != self.away_score
+                    && matches!(
+                        self.overtime.map(|ot| ot.phase),
+                        Some(OvertimePhase::SuddenDeath) | None
+                    );
+                if can_end_now || self.config.overtime_mode == OvertimeRuleMode::TiesAllowed {
+                    self.snap_kind = SnapKind::GameOver;
+                    ClockEvent::GameEnded
+                } else {
+                    let next_period = self.overtime.map_or(2, |ot| ot.period.saturating_add(1));
+                    if let Some(ot) = self.overtime.as_mut() {
+                        ot.period = next_period;
+                    }
+                    self.clock.quarter = 4u8.saturating_add(next_period);
+                    self.clock.quarter_secs = self.config.length.quarter_secs().min(600.0);
+                    self.clock.play_clock_secs = self.config.length.play_clock_secs();
+                    ClockEvent::OvertimeStarted(next_period)
+                }
             }
         }
     }
@@ -602,6 +730,7 @@ impl GameRulesState {
         self.line_of_scrimmage_yd = clamped;
         self.first_down_line_yd = (clamped + 10.0).min(100.0);
         self.clock.play_clock_secs = self.config.length.play_clock_secs();
+        self.kickoff_is_onside = false;
     }
 
     fn setup_kickoff(&mut self, kicking_team: TeamSide, from_yard: f32) {
@@ -612,6 +741,166 @@ impl GameRulesState {
         self.first_down_line_yd = from_yard + 10.0;
         self.clock.clock_running = false;
         self.clock.play_clock_secs = 25.0;
+        self.kickoff_is_onside = false;
+    }
+
+    fn score_for(&self, team: TeamSide) -> u32 {
+        match team {
+            TeamSide::Home => self.home_score,
+            TeamSide::Away => self.away_score,
+        }
+    }
+
+    /// Evaluates NFL Playoff modified sudden-death overtime transitions after a play resolves.
+    fn apply_overtime_post_play(
+        &mut self,
+        prev_snap: SnapKind,
+        prev_possession: TeamSide,
+        res: &mut PlayResolution,
+    ) {
+        let Some(mut ot) = self.overtime else {
+            return;
+        };
+
+        let leader = if self.home_score > self.away_score {
+            Some(TeamSide::Home)
+        } else if self.away_score > self.home_score {
+            Some(TeamSide::Away)
+        } else {
+            None
+        };
+
+        // Kickoff just completed — mark kickoff_pending false once a team establishes scrimmage
+        if matches!(prev_snap, SnapKind::Kickoff { .. }) {
+            ot.kickoff_pending = false;
+            match ot.phase {
+                OvertimePhase::FirstPossession { ref mut opening_team } => {
+                    // Onside recovery by kicking team makes kicking team the opening possession team
+                    if self.snap_kind == SnapKind::Scrimmage {
+                        *opening_team = self.possession;
+                    }
+                    // Opening kickoff returned for TD goes to PAT/2PT, then SecondPossession
+                }
+                OvertimePhase::SecondPossession { second_team } => {
+                    if self.snap_kind == SnapKind::Scrimmage && self.possession != second_team {
+                        // Kicking team recovered an onside kick on second possession
+                        if leader.is_some() {
+                            self.finish_overtime_walkoff(leader.unwrap(), res);
+                            self.overtime = Some(ot);
+                            return;
+                        }
+                        ot.phase = OvertimePhase::SuddenDeath;
+                    } else if res.scored_points > 0 && leader == Some(second_team) {
+                        // Walk-off kick return TD by second team!
+                        self.finish_overtime_walkoff(second_team, res);
+                        self.overtime = Some(ot);
+                        return;
+                    }
+                }
+                OvertimePhase::SuddenDeath => {
+                    if let Some(win_team) = leader {
+                        self.finish_overtime_walkoff(win_team, res);
+                        self.overtime = Some(ot);
+                        return;
+                    }
+                }
+            }
+            self.overtime = Some(ot);
+            return;
+        }
+
+        // Handle post-PAT / 2PT completion in Overtime
+        if matches!(
+            prev_snap,
+            SnapKind::ExtraPointKick | SnapKind::TwoPointConversion
+        ) {
+            match ot.phase {
+                OvertimePhase::FirstPossession { opening_team } => {
+                    ot.phase = OvertimePhase::SecondPossession {
+                        second_team: opening_team.opponent(),
+                    };
+                    ot.kickoff_pending = true;
+                }
+                OvertimePhase::SecondPossession { .. } | OvertimePhase::SuddenDeath => {
+                    if let Some(win_team) = leader {
+                        self.finish_overtime_walkoff(win_team, res);
+                    } else {
+                        ot.phase = OvertimePhase::SuddenDeath;
+                        ot.kickoff_pending = true;
+                    }
+                }
+            }
+            self.overtime = Some(ot);
+            return;
+        }
+
+        // Standard scrimmage / punt / FG play in Overtime
+        match ot.phase {
+            OvertimePhase::FirstPossession { opening_team } => {
+                let defense = opening_team.opponent();
+                // Defense scored (Safety or Defensive TD) -> opening team had their possession, walk-off!
+                if res.scoring_team == Some(defense) {
+                    self.finish_overtime_walkoff(defense, res);
+                } else if res.scoring_team == Some(opening_team) {
+                    if self.snap_kind == SnapKind::ExtraPointChoice {
+                        // Stay in FirstPossession until PAT/2PT finishes
+                    } else {
+                        // Field goal good -> opponent gets matching possession
+                        ot.phase = OvertimePhase::SecondPossession {
+                            second_team: defense,
+                        };
+                        ot.kickoff_pending = true;
+                    }
+                } else if self.possession != prev_possession {
+                    // Opening team punted, turned over, missed FG, or turned over on downs
+                    ot.phase = OvertimePhase::SecondPossession {
+                        second_team: defense,
+                    };
+                    ot.kickoff_pending = false;
+                }
+            }
+            OvertimePhase::SecondPossession { second_team } => {
+                let first_team = second_team.opponent();
+                if res.scoring_team == Some(first_team) {
+                    // First team scored on defense (safety or pick-6) -> immediate walk-off!
+                    self.finish_overtime_walkoff(first_team, res);
+                } else if res.scoring_team == Some(second_team) {
+                    if leader == Some(second_team) {
+                        // Second team took the lead (TD when tied or down 3, or FG when tied) -> walk-off!
+                        self.finish_overtime_walkoff(second_team, res);
+                    } else if self.snap_kind == SnapKind::ExtraPointChoice {
+                        // Second team scored TD to pull within 1 or tie -> let them kick PAT or go for 2!
+                    } else if self.score_for(second_team) == self.score_for(first_team) {
+                        // Field goal tied the game -> Sudden Death!
+                        ot.phase = OvertimePhase::SuddenDeath;
+                        ot.kickoff_pending = true;
+                    } else {
+                        // Still trailing after scoring (e.g., kicked FG down 7) -> game over!
+                        self.finish_overtime_walkoff(first_team, res);
+                    }
+                } else if self.possession != prev_possession {
+                    // Second team failed to score and lost possession
+                    if let Some(win_team) = leader {
+                        self.finish_overtime_walkoff(win_team, res);
+                    } else {
+                        ot.phase = OvertimePhase::SuddenDeath;
+                    }
+                }
+            }
+            OvertimePhase::SuddenDeath => {
+                if let Some(win_team) = leader {
+                    self.finish_overtime_walkoff(win_team, res);
+                }
+            }
+        }
+
+        self.overtime = Some(ot);
+    }
+
+    fn finish_overtime_walkoff(&mut self, winner: TeamSide, res: &mut PlayResolution) {
+        self.snap_kind = SnapKind::GameOver;
+        self.clock.clock_running = false;
+        res.headline = format!("{} — {} WINS IN OVERTIME!", res.headline, winner.label());
     }
 
     /// Resolves a safety against `penalized_team`: awards +2 to the opponent and sets up
@@ -637,6 +926,14 @@ impl GameRulesState {
 
     /// Resolve a completed play and advance down/distance/possession/score/snap_kind.
     pub fn resolve_play(&mut self, outcome: PlayOutcome) -> PlayResolution {
+        let prev_snap = self.snap_kind;
+        let prev_possession = self.possession;
+        let mut res = self.resolve_play_inner(outcome);
+        self.apply_overtime_post_play(prev_snap, prev_possession, &mut res);
+        res
+    }
+
+    fn resolve_play_inner(&mut self, outcome: PlayOutcome) -> PlayResolution {
         let old_los = self.line_of_scrimmage_yd;
         let offense = self.possession;
         let defense = offense.opponent();
@@ -670,6 +967,7 @@ impl GameRulesState {
                 || matches!(
                     outcome,
                     PlayOutcome::TackledAt { offense_yard }
+                        | PlayOutcome::SackedAt { offense_yard }
                         | PlayOutcome::OutOfBoundsAt { offense_yard }
                         if offense_yard <= 0.0
                 )
@@ -741,8 +1039,13 @@ impl GameRulesState {
                     scoring_team: Some(offense),
                 };
             } else {
+                let headline = if matches!(outcome, PlayOutcome::SackedAt { .. }) {
+                    "2-PT CONVERSION FAILED! (SACKED)".to_string()
+                } else {
+                    "2-PT CONVERSION FAILED!".to_string()
+                };
                 return PlayResolution {
-                    headline: "2-PT CONVERSION FAILED!".to_string(),
+                    headline,
                     yards_gained: 0.0,
                     first_down: false,
                     turnover: false,
@@ -909,6 +1212,95 @@ impl GameRulesState {
                     scoring_team: None,
                 }
             }
+            PlayOutcome::FairCatchAt {
+                receiving_offense_yard,
+            } => {
+                let spot = receiving_offense_yard.clamp(1.0, 99.0);
+                self.clock.clock_running = false;
+                self.set_scrimmage(defense, spot);
+                PlayResolution {
+                    headline: format!(
+                        "FAIR CATCH — {} 1ST & 10 AT {}",
+                        defense.label(),
+                        format_yard_line(spot)
+                    ),
+                    yards_gained: 0.0,
+                    first_down: true,
+                    turnover: true,
+                    scored_points: 0,
+                    scoring_team: None,
+                }
+            }
+            PlayOutcome::OnsideKickRecovered {
+                recovering_team,
+                offense_yard,
+                touched_by_receiving,
+            } => {
+                let kick_from = match prev_snap {
+                    SnapKind::Kickoff { from_yard } => from_yard,
+                    _ => old_los,
+                };
+                self.clock.clock_running = false;
+                if recovering_team == offense {
+                    let traveled_ten = offense_yard >= kick_from + 10.0;
+                    if traveled_ten || touched_by_receiving {
+                        let spot = offense_yard.clamp(1.0, 99.0);
+                        self.set_scrimmage(offense, spot);
+                        PlayResolution {
+                            headline: format!(
+                                "ONSIDE KICK RECOVERED BY {} AT {}!",
+                                offense.label(),
+                                format_yard_line(spot)
+                            ),
+                            yards_gained: spot - kick_from,
+                            first_down: true,
+                            turnover: false,
+                            scored_points: 0,
+                            scoring_team: None,
+                        }
+                    } else {
+                        // NFL Rule 6-1-6: Illegal touching of short kickoff (<10 yds) -> receiving ball at spot!
+                        let recv_spot = (100.0 - offense_yard).clamp(1.0, 99.0);
+                        self.set_scrimmage(defense, recv_spot);
+                        PlayResolution {
+                            headline: format!(
+                                "ILLEGAL TOUCHING (SHORT OF 10 YDS) — {} BALL AT {}",
+                                defense.label(),
+                                format_yard_line(recv_spot)
+                            ),
+                            yards_gained: 0.0,
+                            first_down: true,
+                            turnover: true,
+                            scored_points: 0,
+                            scoring_team: None,
+                        }
+                    }
+                } else {
+                    let recv_spot = (100.0 - offense_yard).clamp(1.0, 99.0);
+                    self.set_scrimmage(defense, recv_spot);
+                    PlayResolution {
+                        headline: format!(
+                            "ONSIDE KICK RECOVERED BY {} AT {}!",
+                            defense.label(),
+                            format_yard_line(recv_spot)
+                        ),
+                        yards_gained: 0.0,
+                        first_down: true,
+                        turnover: true,
+                        scored_points: 0,
+                        scoring_team: None,
+                    }
+                }
+            }
+            PlayOutcome::QbSpike => {
+                self.clock.clock_running = false;
+                self.advance_down(old_los, "QB SPIKE (CLOCK STOPPED)")
+            }
+            PlayOutcome::VictoryKneel { offense_yard } => {
+                let spot = offense_yard.clamp(1.0, 99.0);
+                self.clock.clock_running = true;
+                self.advance_down(spot, "QB KNEEL")
+            }
             PlayOutcome::InterceptionAt { offense_yard } => {
                 let new_offense_yd = if offense_yard >= 100.0 {
                     20.0
@@ -932,7 +1324,7 @@ impl GameRulesState {
             } => {
                 if recovering_team == offense {
                     if offense_yard >= 100.0 {
-                        return self.resolve_play(PlayOutcome::Touchdown);
+                        return self.resolve_play_inner(PlayOutcome::Touchdown);
                     }
                     if offense_yard <= 0.0 {
                         return self.resolve_safety(offense);
@@ -953,10 +1345,10 @@ impl GameRulesState {
                     self.advance_down(offense_yard, "FUMBLE RECOVERED BY OFFENSE")
                 } else {
                     if offense_yard <= 0.0 {
-                        return self.resolve_play(PlayOutcome::DefensiveTouchdown);
+                        return self.resolve_play_inner(PlayOutcome::DefensiveTouchdown);
                     }
                     if offense_yard >= 100.0 {
-                        return self.resolve_play(PlayOutcome::Touchback);
+                        return self.resolve_play_inner(PlayOutcome::Touchback);
                     }
                     let new_yd = (100.0 - offense_yard).clamp(1.0, 99.0);
                     self.clock.clock_running = false;
@@ -1003,7 +1395,7 @@ impl GameRulesState {
                     if last_team == defense && impetus_team == defense {
                         return self.resolve_safety(defense);
                     }
-                    return self.resolve_play(PlayOutcome::Touchback);
+                    return self.resolve_play_inner(PlayOutcome::Touchback);
                 }
 
                 // Field of play OOB: follow NFL Rule 4-3-2 OOB clock rule
@@ -1049,20 +1441,29 @@ impl GameRulesState {
             }
             PlayOutcome::TackledAt { offense_yard } => {
                 if offense_yard >= 100.0 {
-                    return self.resolve_play(PlayOutcome::Touchdown);
+                    return self.resolve_play_inner(PlayOutcome::Touchdown);
                 }
                 if offense_yard <= 0.0 {
-                    return self.resolve_play(PlayOutcome::Safety);
+                    return self.resolve_play_inner(PlayOutcome::Safety);
                 }
                 self.clock.clock_running = true;
                 self.advance_down(offense_yard, "TACKLED")
             }
+            PlayOutcome::SackedAt { offense_yard } => {
+                if offense_yard <= 0.0 {
+                    let mut res = self.resolve_play_inner(PlayOutcome::Safety);
+                    res.headline = format!("SACKED IN THE END ZONE — {}", res.headline);
+                    return res;
+                }
+                self.clock.clock_running = true;
+                self.advance_down(offense_yard, "SACKED!")
+            }
             PlayOutcome::OutOfBoundsAt { offense_yard } => {
                 if offense_yard >= 100.0 {
-                    return self.resolve_play(PlayOutcome::Touchdown);
+                    return self.resolve_play_inner(PlayOutcome::Touchdown);
                 }
                 if offense_yard <= 0.0 {
-                    return self.resolve_play(PlayOutcome::Safety);
+                    return self.resolve_play_inner(PlayOutcome::Safety);
                 }
                 // NFL Rule 4-3-2: Outside final 2:00 of Q2 and final 5:00 of Q4, OOB restarts the clock on ready-for-play!
                 let qtr_len = self.config.length.quarter_secs();
@@ -1103,8 +1504,13 @@ impl GameRulesState {
             let new_offense_yd = 100.0 - spot;
             self.clock.clock_running = false;
             self.set_scrimmage(self.possession.opponent(), new_offense_yd);
+            let headline = if tag == "SACKED!" {
+                format!("SACKED! ({gain_text}) — TURNOVER ON DOWNS!")
+            } else {
+                format!("TURNOVER ON DOWNS! ({gain_text})")
+            };
             PlayResolution {
-                headline: format!("TURNOVER ON DOWNS! ({gain_text})"),
+                headline,
                 yards_gained,
                 first_down: false,
                 turnover: true,
@@ -1421,5 +1827,155 @@ mod tests {
         assert_eq!(r_try.away_score, 1);
         assert_eq!(r_try.snap_kind, SnapKind::Kickoff { from_yard: 35.0 });
         assert_eq!(r_try.possession, TeamSide::Home);
+    }
+
+    #[test]
+    fn regular_season_ties_allowed_and_playoff_overtime_rules() {
+        // 1. Default TiesAllowed: Q4 expires tied -> GameOver tie!
+        let mut reg = GameRulesState::from_config(MatchConfig {
+            overtime_mode: OvertimeRuleMode::TiesAllowed,
+            ..Default::default()
+        });
+        reg.snap_kind = SnapKind::Scrimmage;
+        reg.home_score = 17;
+        reg.away_score = 17;
+        reg.clock.quarter = 4;
+        reg.clock.quarter_secs = 0.0;
+        assert_eq!(reg.check_quarter_expiration_after_play(), ClockEvent::GameEnded);
+        assert_eq!(reg.snap_kind, SnapKind::GameOver);
+        assert!(!reg.is_overtime());
+
+        // 2. PlayoffOvertime: Q4 expires tied -> OT Period 1 kickoff!
+        let mut po = GameRulesState::from_config(MatchConfig {
+            overtime_mode: OvertimeRuleMode::PlayoffOvertime,
+            opening_kicker: TeamSide::Home,
+            ..Default::default()
+        });
+        po.snap_kind = SnapKind::Scrimmage;
+        po.home_score = 21;
+        po.away_score = 21;
+        po.clock.quarter = 4;
+        po.clock.quarter_secs = 0.0;
+        assert_eq!(
+            po.check_quarter_expiration_after_play(),
+            ClockEvent::OvertimeStarted(1)
+        );
+        assert!(po.is_overtime());
+        assert_eq!(po.clock.quarter, 5);
+        assert!(po.clock.format_game_clock().starts_with("OT "));
+        assert_eq!(po.snap_kind, SnapKind::Kickoff { from_yard: 35.0 });
+
+        // Away receives opening OT kickoff and kicks a FG -> Home gets matching SecondPossession!
+        po.resolve_play(PlayOutcome::Touchback);
+        assert_eq!(po.possession, TeamSide::Away);
+        po.resolve_play(PlayOutcome::FieldGoalGood);
+        assert_eq!(po.away_score, 24);
+        assert_ne!(po.snap_kind, SnapKind::GameOver);
+        assert_eq!(
+            po.overtime.unwrap().phase,
+            OvertimePhase::SecondPossession {
+                second_team: TeamSide::Home
+            }
+        );
+
+        // Home receives kickoff and scores a walk-off TD -> GameOver immediately!
+        po.resolve_play(PlayOutcome::Touchback);
+        assert_eq!(po.possession, TeamSide::Home);
+        let walkoff = po.resolve_play(PlayOutcome::Touchdown);
+        assert_eq!(po.home_score, 27);
+        assert_eq!(po.snap_kind, SnapKind::GameOver);
+        assert!(walkoff.headline.contains("OVERTIME"));
+
+        // 3. Tied OT period rolls into 2OT!
+        let mut ot2 = GameRulesState::from_config(MatchConfig {
+            overtime_mode: OvertimeRuleMode::PlayoffOvertime,
+            ..Default::default()
+        });
+        ot2.snap_kind = SnapKind::Scrimmage;
+        ot2.clock.quarter = 4;
+        ot2.clock.quarter_secs = 0.0;
+        ot2.check_quarter_expiration_after_play();
+        ot2.resolve_play(PlayOutcome::Touchback);
+        ot2.clock.quarter_secs = 0.0;
+        assert_eq!(
+            ot2.check_quarter_expiration_after_play(),
+            ClockEvent::OvertimeStarted(2)
+        );
+        assert_eq!(ot2.clock.quarter, 6);
+        assert!(ot2.clock.format_game_clock().starts_with("2OT "));
+    }
+
+    #[test]
+    fn onside_kick_fair_catch_spike_and_kneel_rules() {
+        // Onside kick >=10 yards recovered by kicking team -> retains possession!
+        let mut r = GameRulesState::from_config(MatchConfig::default());
+        assert!(r.toggle_onside_kick());
+        assert!(r.kickoff_is_onside);
+        let ok = r.resolve_play(PlayOutcome::OnsideKickRecovered {
+            recovering_team: TeamSide::Home,
+            offense_yard: 47.0,
+            touched_by_receiving: false,
+        });
+        assert!(!ok.turnover);
+        assert_eq!(r.possession, TeamSide::Home);
+        assert_eq!(r.line_of_scrimmage_yd, 47.0);
+        assert!(!r.kickoff_is_onside);
+
+        // Onside kick <10 yards touched by kicking team -> Illegal touching, receiving ball!
+        let mut r_bad = GameRulesState::from_config(MatchConfig::default());
+        let bad = r_bad.resolve_play(PlayOutcome::OnsideKickRecovered {
+            recovering_team: TeamSide::Home,
+            offense_yard: 42.0,
+            touched_by_receiving: false,
+        });
+        assert!(bad.turnover);
+        assert_eq!(r_bad.possession, TeamSide::Away);
+        assert_eq!(r_bad.line_of_scrimmage_yd, 58.0);
+
+        // Fair catch spots ball cleanly and stops clock
+        let mut r_fc = GameRulesState::from_config(MatchConfig::default());
+        r_fc.resolve_play(PlayOutcome::FairCatchAt {
+            receiving_offense_yard: 31.0,
+        });
+        assert_eq!(r_fc.possession, TeamSide::Away);
+        assert_eq!(r_fc.line_of_scrimmage_yd, 31.0);
+        assert!(!r_fc.clock.clock_running);
+
+        // QB Spike stops clock at same LOS; Victory Kneel keeps clock running and loses 1 yard
+        let mut r_clk = GameRulesState::scrimmage_at(TeamSide::Home, 40.0);
+        r_clk.clock.clock_running = true;
+        r_clk.resolve_play(PlayOutcome::QbSpike);
+        assert!(!r_clk.clock.clock_running);
+        assert_eq!(r_clk.down, 2);
+        assert_eq!(r_clk.line_of_scrimmage_yd, 40.0);
+
+        r_clk.resolve_play(PlayOutcome::VictoryKneel { offense_yard: 39.0 });
+        assert!(r_clk.clock.clock_running);
+        assert_eq!(r_clk.down, 3);
+        assert_eq!(r_clk.line_of_scrimmage_yd, 39.0);
+    }
+
+    #[test]
+    fn sack_outcomes_call_out_sacks_on_scrimmage_fourth_down_and_safety() {
+        // 1st-down sack calls out SACKED! with negative yards and keeps clock running
+        let mut r = GameRulesState::scrimmage_at(TeamSide::Home, 35.0);
+        let res = r.resolve_play(PlayOutcome::SackedAt { offense_yard: 28.0 });
+        assert_eq!(res.headline, "SACKED! (-7 YDS)");
+        assert_eq!(r.down, 2);
+        assert_eq!(r.line_of_scrimmage_yd, 28.0);
+        assert!(r.clock.clock_running);
+
+        // 4th-down sack calls out BOTH the sack and turnover on downs
+        r.down = 4;
+        let tod = r.resolve_play(PlayOutcome::SackedAt { offense_yard: 22.0 });
+        assert!(tod.turnover);
+        assert_eq!(tod.headline, "SACKED! (-6 YDS) — TURNOVER ON DOWNS!");
+
+        // End-zone sack calls out sack + awards safety (+2 to defense)
+        let mut r_ez = GameRulesState::scrimmage_at(TeamSide::Home, 4.0);
+        let saf = r_ez.resolve_play(PlayOutcome::SackedAt { offense_yard: -2.0 });
+        assert!(saf.headline.starts_with("SACKED IN THE END ZONE — SAFETY!"));
+        assert_eq!(saf.scored_points, 2);
+        assert_eq!(saf.scoring_team, Some(TeamSide::Away));
     }
 }

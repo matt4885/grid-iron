@@ -9,6 +9,7 @@ use crate::ball::{Football, PlayDeadMessage};
 use crate::field::MatchState;
 use crate::officiating::PenaltyFlagThrownMessage;
 use crate::player::{angle_diff, horizontal_dir_to_yaw, FootballPlayer, PlayPhase};
+use crate::replay::GamePauseState;
 
 pub struct OfficialsPlugin;
 
@@ -23,9 +24,9 @@ impl Plugin for OfficialsPlugin {
                 (
                     build_referee_animation_graph,
                     setup_spawned_referee_rigs,
-                    handle_official_signals,
-                    update_officiating_crew_ai,
-                    drive_referee_animations,
+                    handle_official_signals.run_if(in_state(GamePauseState::Running)),
+                    update_officiating_crew_ai.run_if(in_state(GamePauseState::Running)),
+                    drive_referee_animations.run_if(in_state(GamePauseState::Running)),
                     update_chain_gang_markers,
                 )
                     .chain(),
@@ -679,7 +680,7 @@ fn update_officiating_crew_ai(
         // During MatchSetup, PlayCall (huddle), or PreSnap, smoothly settle onto pre-snap marks
         if matches!(
             cur_phase,
-            PlayPhase::MatchSetup | PlayPhase::PlayCall | PlayPhase::PreSnap
+            PlayPhase::MatchSetup | PlayPhase::SeasonHub | PlayPhase::PlayCall | PlayPhase::PreSnap
         ) {
             let (target, look_t) = presnap_official_pose(off.role, &match_state.rules);
             let to_t = Vec3::new(target.x - tf.translation.x, 0.0, target.z - tf.translation.z);

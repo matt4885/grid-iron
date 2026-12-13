@@ -1,6 +1,9 @@
 mod game_screens;
+mod pause_menu;
 pub mod playbook_ui;
+mod player_stats_bug;
 mod scorebug;
+pub mod settings_menu;
 mod visor;
 
 use bevy::ecs::system::SystemParam;
@@ -14,15 +17,22 @@ use crate::camera::{CameraMode, CameraRig};
 use crate::field::MatchState;
 use crate::kicking::{KickMeterState, WindState};
 use crate::officiating::OfficiatingState;
+use crate::play::{PreSnapChessState, PreSnapMenuMode};
 use crate::player::{ControlState, FootballPlayer, PlayPhase};
+use crate::settings::GameSettings;
 use crate::weather::WorldWeatherState;
 
 use self::game_screens::GameScreensPlugin;
+use self::pause_menu::PauseMenuUiPlugin;
 use self::playbook_ui::PlaybookUiPlugin;
+use self::player_stats_bug::{
+    spawn_player_stats_bug, update_player_stats_bug, PlayerStatBugAnimState,
+};
 use self::scorebug::{
     spawn_scorebug, update_scorebug_clock, update_scorebug_situation, update_scorebug_teams,
     ScoreBugAnimState,
 };
+use self::settings_menu::SettingsMenuUiPlugin;
 use self::visor::{spawn_first_person_visor, update_first_person_visor, VisorAnimState};
 
 pub struct HudPlugin;
@@ -31,12 +41,21 @@ impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ScoreBugAnimState>()
             .init_resource::<VisorAnimState>()
-            .add_plugins((PlaybookUiPlugin, GameScreensPlugin))
-            .add_systems(Startup, spawn_hud)
+            .init_resource::<PlayerStatBugAnimState>()
+            .init_resource::<FpsTrackerState>()
+            .add_plugins((
+                PlaybookUiPlugin,
+                GameScreensPlugin,
+                PauseMenuUiPlugin,
+                SettingsMenuUiPlugin,
+            ))
+            .add_systems(Startup, (spawn_hud, spawn_fps_overlay))
             .add_systems(
                 Update,
                 (
                     update_hud,
+                    update_fps_overlay,
+                    update_player_stats_bug,
                     update_first_person_visor,
                     update_scorebug_teams,
                     update_scorebug_clock,
@@ -45,6 +64,18 @@ impl Plugin for HudPlugin {
             );
     }
 }
+
+#[derive(Resource, Default)]
+struct FpsTrackerState {
+    smoothed_dt: f32,
+    refresh_accum: f32,
+}
+
+#[derive(Component)]
+struct FpsCounterBadge;
+
+#[derive(Component)]
+struct FpsCounterText;
 
 #[derive(Component)]
 struct HudRoot;
@@ -91,6 +122,7 @@ fn spawn_hud(
     visor_anim.generated_aspect_x100 = (initial_aspect * 100.0).round() as u32;
     let _visor_layer = spawn_first_person_visor(&mut commands, images.as_deref_mut(), initial_aspect);
     let scorebug_anchor = spawn_scorebug(&mut commands);
+    let stats_bug = spawn_player_stats_bug(&mut commands);
 
     let root = commands
         .spawn((
@@ -127,13 +159,13 @@ fn spawn_hud(
                         TextColor(Color::srgb(0.79, 0.85, 0.93)),
                     )],
                 ),
-                // Top-Right Audio Muted Indicator
+                // Top-Left Audio Muted Indicator (stacked cleanly below Field Conditions chip)
                 (
                     MutedBadge,
                     Node {
                         position_type: PositionType::Absolute,
-                        top: px(14.0),
-                        right: px(14.0),
+                        top: px(58.0),
+                        left: px(14.0),
                         padding: UiRect::axes(px(10.0), px(5.0)),
                         border: UiRect::all(px(1.0)),
                         border_radius: BorderRadius::all(px(5.0)),
@@ -301,7 +333,80 @@ fn spawn_hud(
 
     // Visor stays a top-level sibling (GlobalZIndex(1)) so it remains visible inside the
     // First-Person huddle during PlayCall even while HudRoot (GlobalZIndex(5)) is hidden!
-    commands.entity(root).add_child(scorebug_anchor);
+    commands
+        .entity(root)
+        .add_children(&[scorebug_anchor, stats_bug]);
+}
+
+fn spawn_fps_overlay(mut commands: Commands) {
+    commands.spawn((
+        FpsCounterBadge,
+        GlobalZIndex(40),
+        Node {
+            position_type: PositionType::Absolute,
+            top: px(12.0),
+            right: px(14.0),
+            padding: UiRect::axes(px(10.0), px(5.0)),
+            border: UiRect::all(px(1.0)),
+            border_radius: BorderRadius::all(px(5.0)),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.04, 0.07, 0.12, 0.85)),
+        BorderColor::all(Color::srgba(0.97, 0.79, 0.19, 0.40)),
+        Visibility::Hidden,
+        Pickable::IGNORE,
+        children![(
+            FpsCounterText,
+            Text::new("60 FPS  |  16.7 ms"),
+            TextFont {
+                font_size: FontSize::Px(11.5),
+                ..default()
+            },
+            TextColor(Color::srgb(0.98, 0.86, 0.30)),
+            Pickable::IGNORE,
+        )],
+    ));
+}
+
+fn update_fps_overlay(
+    real_time: Res<Time<Real>>,
+    settings: Option<Res<GameSettings>>,
+    mut tracker: ResMut<FpsTrackerState>,
+    mut badge_q: Query<&mut Visibility, With<FpsCounterBadge>>,
+    mut text_q: Query<&mut Text, With<FpsCounterText>>,
+) {
+    let show = settings.as_deref().is_some_and(|s| s.show_fps);
+    if let Ok(mut vis) = badge_q.single_mut() {
+        let desired = if show {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *vis != desired {
+            *vis = desired;
+        }
+    }
+    if !show {
+        return;
+    }
+
+    let dt = real_time.delta_secs();
+    if dt > 0.0001 && dt < 1.0 {
+        if tracker.smoothed_dt <= 0.0 {
+            tracker.smoothed_dt = dt;
+        } else {
+            tracker.smoothed_dt = tracker.smoothed_dt * 0.90 + dt * 0.10;
+        }
+    }
+    tracker.refresh_accum += dt;
+    if tracker.refresh_accum >= 0.20 && tracker.smoothed_dt > 0.0001 {
+        tracker.refresh_accum = 0.0;
+        let fps = (1.0 / tracker.smoothed_dt).round() as u32;
+        let ms = tracker.smoothed_dt * 1000.0;
+        if let Ok(mut txt) = text_q.single_mut() {
+            **txt = format!("{fps} FPS  |  {ms:.1} ms");
+        }
+    }
 }
 
 #[derive(SystemParam)]
@@ -316,6 +421,7 @@ struct HudStateParams<'w> {
     control: Res<'w, ControlState>,
     throw_charge: Res<'w, ThrowChargeState>,
     kick_meter: Res<'w, KickMeterState>,
+    chess: Res<'w, PreSnapChessState>,
 }
 
 fn update_hud(
@@ -384,7 +490,10 @@ fn update_hud(
             Without<PlayerCardText>,
         ),
     >,
-    mut stamina_bar: Query<&mut Node, (With<StaminaFill>, Without<PowerBarFill>)>,
+    mut stamina_bar: Query<
+        (&mut Node, &mut BackgroundColor),
+        (With<StaminaFill>, Without<PowerBarFill>),
+    >,
     mut power_bar: Query<
         (&mut Node, &mut BackgroundColor),
         (With<PowerBarFill>, Without<StaminaFill>),
@@ -410,12 +519,15 @@ fn update_hud(
         control,
         throw_charge,
         kick_meter,
+        chess,
     } = hud;
-    let hide_hud = matches!(*phase.get(), PlayPhase::MatchSetup | PlayPhase::PlayCall)
-        || matches!(
-            match_state.rules.snap_kind,
-            SnapKind::Halftime | SnapKind::GameOver
-        );
+    let hide_hud = matches!(
+        *phase.get(),
+        PlayPhase::MatchSetup | PlayPhase::SeasonHub | PlayPhase::PlayCall
+    ) || matches!(
+        match_state.rules.snap_kind,
+        SnapKind::Halftime | SnapKind::GameOver
+    );
     if let Ok(mut vis) = hud_root.single_mut() {
         *vis = if hide_hud {
             Visibility::Hidden
@@ -464,6 +576,8 @@ fn update_hud(
         };
         border.set_all(if officiating.pending_decision.is_some() {
             Color::srgb(0.99, 0.82, 0.06)
+        } else if match_state.last_headline.contains("SACK") {
+            Color::srgb(0.98, 0.36, 0.22)
         } else {
             Color::srgba(0.97, 0.79, 0.19, 0.42)
         });
@@ -478,6 +592,7 @@ fn update_hud(
     let is_kick_presnap = rules.snap_kind.is_kick_play() && *phase.get() == PlayPhase::PreSnap;
 
     let mut stamina_pct = 100.0;
+    let mut stamina_exhausted = false;
     if let Ok(mut text) = player_card.single_mut() {
         if control.ai_takes_over_controlled {
             **text = format!(
@@ -486,6 +601,7 @@ fn update_hud(
             );
         } else if let Some(p) = control.controlled.and_then(|e| players.get(e).ok()) {
             stamina_pct = (p.stamina * 100.0).clamp(0.0, 100.0);
+            stamina_exhausted = p.stamina_exhausted;
             let side_tag = if p.team == rules.possession {
                 "OFF"
             } else {
@@ -493,6 +609,10 @@ fn update_hud(
             };
             let meter_label = if is_kick_presnap {
                 format!("KICK POWER (LOFT {:.0} deg)", kick_meter.loft_deg)
+            } else if let Some(sk) = p.active_skill_move {
+                format!("MOVE: {}  |  STAMINA", sk.label())
+            } else if p.stamina_exhausted {
+                "EXHAUSTED — RECOVERING".to_string()
             } else {
                 "STAMINA / THROW POWER".to_string()
             };
@@ -518,8 +638,15 @@ fn update_hud(
         }
     }
 
-    if let Ok(mut node) = stamina_bar.single_mut() {
+    if let Ok((mut node, mut bg)) = stamina_bar.single_mut() {
         node.width = percent(stamina_pct);
+        bg.0 = if stamina_exhausted || stamina_pct < 15.0 {
+            Color::srgb(0.92, 0.24, 0.22)
+        } else if stamina_pct < 40.0 {
+            Color::srgb(0.95, 0.72, 0.16)
+        } else {
+            Color::srgb(0.22, 0.82, 0.42)
+        };
     }
 
     if let Ok((mut node, mut bg)) = power_bar.single_mut() {
@@ -572,13 +699,22 @@ fn update_hud(
             | SnapKind::FieldGoal
             | SnapKind::ExtraPointKick => {
                 if user_on_offense {
+                    let onside_hint = if matches!(rules.snap_kind, SnapKind::Kickoff { .. }) {
+                        if rules.kickoff_is_onside {
+                            " | [O] ONSIDE ARMED"
+                        } else {
+                            " | [O] Onside"
+                        }
+                    } else {
+                        ""
+                    };
                     format!(
-                        "SPECIAL TEAMS (KICKING): {}\nA/D: Aim Kick  |  W/S: Loft Angle\nHold & Release SPACE or LMB: Kick\n(Switch back on 4th down with [1-6])\nC: Cam | Tab: Switch Team | Shift+R: Setup",
-                        off_play.name
+                        "SPECIAL TEAMS (KICKING): {}{}\nA/D: Aim Kick  |  W/S: Loft Angle\nHold & Release SPACE or LMB: Kick\nC: Cam | Tab: Switch Team | Esc: Pause",
+                        off_play.name, onside_hint
                     )
                 } else {
                     format!(
-                        "SPECIAL TEAMS ({}): {}\nWASD+Shift: Return / Rush  |  LMB: Tackle/Shove\nSpace: Dive | Q: Nearest Def | Tab: Switch Team\nC: Cam | Shift+R: Setup",
+                        "SPECIAL TEAMS ({}): {}\nWASD+Shift: Return / Rush  |  H: Fair Catch\nSpace: Dive | Z/X: Juke | Q: Spin/Switch | Esc: Pause",
                         if matches!(rules.snap_kind, SnapKind::FieldGoal | SnapKind::ExtraPointKick) {
                             "BLOCK"
                         } else {
@@ -589,30 +725,77 @@ fn update_hud(
                 }
             }
             SnapKind::Halftime => "HALFTIME — Press [ENTER] to start 2nd Half!".to_string(),
-            SnapKind::GameOver => "GAME OVER — Press [ENTER] for Match Setup!".to_string(),
-            SnapKind::Scrimmage | SnapKind::TwoPointConversion => match user_team {
-                Some(t) if t == rules.possession => format!(
-                    "YOUR OFFENSE ({}) [B: Huddle]: {} [{}]  |  [P] Punt [F] FG\nDEFENSE: {} CPU COORDINATOR\n------------------------------------------\nSpace: Snap/Dive | WASD+Shift: Move | E: Handoff\nLMB: Throw/Shove | RMB: Zoom | Q: Carrier | T: Timeout\nC: Cam | Tab: Switch ({}) | G: Play Art | Shift+R: Setup",
-                    match_state.team_abbr(t),
-                    off_play.name,
-                    off_play.category.tag(),
-                    match_state.team_abbr(t.opponent()),
-                    match_state.team_abbr(t),
-                ),
-                Some(t) => format!(
-                    "YOUR DEFENSE ({}) [B: Huddle]: {}\nOFFENSE: {} CPU COORDINATOR (Auto-Snap)\n------------------------------------------\nWASD: Shift Pre-Snap / Move | Space: Ready / Dive\nLMB: Tackle / Shed | F: Jump/Swat | Q: Nearest Def\nC: Cam | Tab: Switch ({}) | T: Timeout | Shift+R: Setup",
-                    match_state.team_abbr(t),
-                    def_play.name,
-                    match_state.team_abbr(t.opponent()),
-                    match_state.team_abbr(t),
-                ),
-                None => format!(
-                    "COACH WATCH — OFF [1-6]: {} [{}] | [P] Punt [F] FG\nDEF [F1-F5]: {}\n------------------------------------------\nSpace: Snap | C: Cam | V: Toggle AI | T: Timeout\nF6: Weather | F7: Time | F8: Mute | Shift+R: Setup",
-                    off_play.name,
-                    off_play.category.tag(),
-                    def_play.name,
-                ),
-            },
+            SnapKind::GameOver => "GAME OVER — Press [ENTER] to continue!".to_string(),
+            SnapKind::Scrimmage | SnapKind::TwoPointConversion => {
+                if *phase.get() == PlayPhase::PreSnap && chess.menu_mode != PreSnapMenuMode::None {
+                    match chess.menu_mode {
+                        PreSnapMenuMode::Audibles => {
+                            let cur_idx = if user_on_offense {
+                                match_state.offensive_play_idx
+                            } else {
+                                match_state.defensive_play_idx
+                            };
+                            let cands = match_state
+                                .playbooks
+                                .audible_candidates_for(user_on_offense, cur_idx);
+                            let plays = if user_on_offense {
+                                match_state.playbooks.scrimmage_offense()
+                            } else {
+                                match_state.playbooks.scrimmage_defense()
+                            };
+                            let mut lines = String::from("QUICK AUDIBLES ([U] Close):\n");
+                            for (i, &pidx) in cands.iter().enumerate() {
+                                if let Some(pl) = plays.get(pidx) {
+                                    lines.push_str(&format!("[{}] {}  ", i + 1, pl.name));
+                                    if i == 1 {
+                                        lines.push('\n');
+                                    }
+                                }
+                            }
+                            if user_on_offense {
+                                lines.push_str("\n[5] Clock Spike  |  [6] Victory Kneel");
+                            }
+                            lines
+                        }
+                        PreSnapMenuMode::HotRouteSelectReceiver => {
+                            "HOT ROUTE — PICK RECEIVER ([H] Cancel):\n[1] WR1  [2] WR2  [3] WR3/Slot  [4] TE  [5] RB"
+                                .to_string()
+                        }
+                        PreSnapMenuMode::HotRouteSelectRoute(_) => {
+                            "HOT ROUTE — PICK ROUTE ([H] Cancel):\n[1] Slant  [2] Streak  [3] Out  [4] Drag\n[5] Curl   [6] Fade    [7] Max Protect"
+                                .to_string()
+                        }
+                        PreSnapMenuMode::DefenseAdjust => {
+                            "DEFENSIVE ADJUSTMENTS ([H] Cancel):\n[1] Press  [2] Off Cushion  [3] Show Blitz\n[4] Pass Commit  [5] DL Left  [6] DL Right"
+                                .to_string()
+                        }
+                        PreSnapMenuMode::None => String::new(),
+                    }
+                } else {
+                    let flip_tag = if match_state.play_flipped { " [FLIP]" } else { "" };
+                    match user_team {
+                        Some(t) if t == rules.possession => format!(
+                            "YOUR OFFENSE ({}) [B: Huddle]: {} [{}]{}\nPRE-SNAP: [X] Flip | [M] Motion | [U] Audible | [H] Hot Route\nLIVE: Z/X Juke | Q Spin | F Stiff-Arm | K Slide | E Handoff/Lateral\nSpace: Snap/Dive | LMB: Throw | T: Timeout | Esc: Pause | I: Replay",
+                            match_state.team_abbr(t),
+                            off_play.name,
+                            off_play.category.tag(),
+                            flip_tag,
+                        ),
+                        Some(t) => format!(
+                            "YOUR DEFENSE ({}) [B: Huddle]: {}{}\nPRE-SNAP: [X] Flip | [U] Audible | [H] Coverage/DL Shift\nLIVE: Z/X Rush Swim | X Hit-Stick | E Strip | F Jump/Bull\nSpace: Ready/Dive | Q: Nearest Def | T: Timeout | Esc: Pause",
+                            match_state.team_abbr(t),
+                            def_play.name,
+                            flip_tag,
+                        ),
+                        None => format!(
+                            "COACH WATCH — OFF: {} [{}] | DEF: {}\nSpace: Snap | C: Cam | V: Toggle AI | T: Timeout | Esc: Pause | I: Replay",
+                            off_play.name,
+                            off_play.category.tag(),
+                            def_play.name,
+                        ),
+                    }
+                }
+            }
         };
         **text = details;
     }

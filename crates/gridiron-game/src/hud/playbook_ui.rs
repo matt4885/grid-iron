@@ -9,10 +9,12 @@ use gridiron_core::{drive_direction, PlayAssignment, PlayCategory, PlayDefinitio
 
 use crate::camera::{CameraMode, CameraRig};
 use crate::field::{DefensiveStCall, MatchState};
+use crate::gamepad::GamepadFrameState;
 use crate::play::{
     choose_cpu_defense_call, choose_cpu_offense_call, CpuCoordinatorState, HuddleBreakState,
 };
 use crate::player::{angle_diff, horizontal_dir_to_yaw, ControlState, PlayPhase};
+use crate::replay::GamePauseState;
 
 /// Caches procedural X's & O's playbook diagram textures keyed by play ID.
 #[derive(Resource, Default)]
@@ -46,26 +48,55 @@ pub struct PlayCallUiRoot {
 #[derive(Component)]
 struct WristPreviewLabel;
 
+/// Tracks keyboard / gamepad grid focus & page in the expanded playbook UI.
+#[derive(Resource, Default, Debug, Clone)]
+pub struct PlayCallFocus {
+    pub focused_idx: usize,
+    pub page: usize,
+    pub dirty: bool,
+}
+
 pub struct PlaybookUiPlugin;
 
 impl Plugin for PlaybookUiPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PlaybookDiagramCache>()
+            .init_resource::<PlayCallFocus>()
             .add_message::<SelectPlayCallMessage>()
             .add_message::<HoveredPlayLabelMessage>()
             .add_systems(OnEnter(PlayPhase::PlayCall), spawn_playcall_ui)
             .add_systems(
                 Update,
                 (
-                    handle_playcall_look_around,
-                    handle_playcall_keyboard,
-                    handle_playcall_selection,
-                    sync_playcall_ui_on_camera_change,
-                    update_wrist_preview_label,
-                )
-                    .chain()
-                    .run_if(in_state(PlayPhase::PlayCall)),
+                    sync_playcall_ui_visibility_for_replay.run_if(in_state(PlayPhase::PlayCall)),
+                    (
+                        handle_playcall_look_around,
+                        handle_playcall_keyboard,
+                        handle_playcall_selection,
+                        sync_playcall_ui_on_camera_change,
+                        update_wrist_preview_label,
+                    )
+                        .chain()
+                        .run_if(in_state(PlayPhase::PlayCall))
+                        .run_if(in_state(GamePauseState::Running)),
+                ),
             );
+    }
+}
+
+fn sync_playcall_ui_visibility_for_replay(
+    pause_state: Res<State<GamePauseState>>,
+    mut roots: Query<&mut Visibility, With<PlayCallUiRoot>>,
+) {
+    let desired = if *pause_state.get() == GamePauseState::InstantReplay {
+        Visibility::Hidden
+    } else {
+        Visibility::Inherited
+    };
+    for mut vis in &mut roots {
+        if *vis != desired {
+            *vis = desired;
+        }
     }
 }
 
@@ -356,14 +387,33 @@ fn spawn_playcall_ui(
     match_state: Res<MatchState>,
     control: Res<ControlState>,
     rig: Res<CameraRig>,
+    mut focus: ResMut<PlayCallFocus>,
     mut cache: ResMut<PlaybookDiagramCache>,
     mut images: Option<ResMut<Assets<Image>>>,
 ) {
+    let possession = match_state.rules.possession;
+    let user_on_offense = control.user_team.is_none_or(|t| t == possession);
+    let total = if user_on_offense {
+        match_state.playbooks.scrimmage_offense().len().max(1)
+    } else {
+        match_state.playbooks.scrimmage_defense().len().max(1)
+    };
+    let page_size = if user_on_offense { 12 } else { 9 };
+    let cur = if user_on_offense {
+        match_state.offensive_play_idx % total
+    } else {
+        match_state.defensive_play_idx % total
+    };
+    focus.focused_idx = cur;
+    focus.page = cur / page_size;
+    focus.dirty = false;
+
     spawn_playcall_ui_for_mode(
         &mut commands,
         &match_state,
         &control,
         rig.mode,
+        &focus,
         &mut cache,
         images.as_deref_mut(),
     );
@@ -374,12 +424,13 @@ fn sync_playcall_ui_on_camera_change(
     match_state: Res<MatchState>,
     control: Res<ControlState>,
     rig: Res<CameraRig>,
+    mut focus: ResMut<PlayCallFocus>,
     mut cache: ResMut<PlaybookDiagramCache>,
     mut images: Option<ResMut<Assets<Image>>>,
     existing_roots: Query<(Entity, &PlayCallUiRoot)>,
 ) {
     let want_fp = rig.mode == CameraMode::FirstPerson;
-    let mut needs_rebuild = existing_roots.is_empty();
+    let mut needs_rebuild = existing_roots.is_empty() || focus.dirty;
     for (_, root) in &existing_roots {
         if root.layout_is_first_person != want_fp {
             needs_rebuild = true;
@@ -389,6 +440,7 @@ fn sync_playcall_ui_on_camera_change(
     if !needs_rebuild {
         return;
     }
+    focus.dirty = false;
     for (e, _) in &existing_roots {
         commands.entity(e).despawn();
     }
@@ -397,6 +449,7 @@ fn sync_playcall_ui_on_camera_change(
         &match_state,
         &control,
         rig.mode,
+        &focus,
         &mut cache,
         images.as_deref_mut(),
     );
@@ -407,13 +460,14 @@ fn spawn_playcall_ui_for_mode(
     match_state: &MatchState,
     control: &ControlState,
     cam_mode: CameraMode,
+    focus: &PlayCallFocus,
     cache: &mut PlaybookDiagramCache,
     images: Option<&mut Assets<Image>>,
 ) {
     if cam_mode == CameraMode::FirstPerson {
-        spawn_wrist_coach_ui(commands, match_state, control, cache, images);
+        spawn_wrist_coach_ui(commands, match_state, control, focus, cache, images);
     } else {
-        spawn_huddle_dock_ui(commands, match_state, control, cam_mode, cache, images);
+        spawn_huddle_dock_ui(commands, match_state, control, cam_mode, focus, cache, images);
     }
 }
 
@@ -478,6 +532,7 @@ fn spawn_wrist_coach_ui(
     commands: &mut Commands,
     match_state: &MatchState,
     control: &ControlState,
+    focus: &PlayCallFocus,
     cache: &mut PlaybookDiagramCache,
     mut images: Option<&mut Assets<Image>>,
 ) {
@@ -491,10 +546,10 @@ fn spawn_wrist_coach_ui(
     let team_secondary = Color::srgb(tc.secondary.0, tc.secondary.1, tc.secondary.2);
 
     let situation = format!(
-        "{}  •  {}  •  Q{} {}",
+        "{}  •  {}  •  {} {}",
         rules.down_and_distance_label(),
         gridiron_core::format_yard_line(rules.line_of_scrimmage_yd),
-        rules.clock.quarter,
+        crate::hud::scorebug::format_quarter_badge(rules),
         crate::hud::scorebug::format_broadcast_clock(rules.clock.quarter_secs),
     );
 
@@ -719,7 +774,7 @@ fn spawn_wrist_coach_ui(
         .id();
     commands.entity(vinyl_window).add_child(glare);
 
-    let plays: Vec<PlayDefinition> = if user_on_offense {
+    let all_plays: Vec<PlayDefinition> = if user_on_offense {
         match_state
             .playbooks
             .scrimmage_offense()
@@ -736,6 +791,12 @@ fn spawn_wrist_coach_ui(
     };
 
     let cols: usize = if user_on_offense { 4 } else { 3 };
+    let page_size: usize = if user_on_offense { 12 } else { 9 };
+    let total_pages = all_plays.len().div_ceil(page_size).max(1);
+    let page = focus.page % total_pages;
+    let page_start = page * page_size;
+    let page_end = (page_start + page_size).min(all_plays.len());
+    let plays = &all_plays[page_start..page_end];
     let diag_h = if user_on_offense { 94.0 } else { 108.0 };
 
     let card_grid = commands
@@ -761,17 +822,14 @@ fn spawn_wrist_coach_ui(
         commands.entity(card_grid).add_child(row_node);
 
         for (col_i, play) in chunk.iter().enumerate() {
-            let idx = row_i * cols + col_i;
+            let local_idx = row_i * cols + col_i;
+            let idx = page_start + local_idx;
             let choice = if user_on_offense {
                 PlayCallChoice::OffensePlay(idx)
             } else {
                 PlayCallChoice::DefensePlay(idx)
             };
-            let is_selected = if user_on_offense {
-                match_state.offensive_play_idx % plays.len() == idx
-            } else {
-                match_state.defensive_play_idx % plays.len() == idx
-            };
+            let is_selected = idx == focus.focused_idx;
 
             let (badge_bg, cell_tint) = if user_on_offense {
                 match play.category {
@@ -826,7 +884,7 @@ fn spawn_wrist_coach_ui(
                 .as_deref_mut()
                 .map(|imgs| get_or_generate_diagram(cache, play, user_on_offense, imgs));
 
-            let hotkey = HOTKEY_LABELS.get(idx).copied().unwrap_or("");
+            let hotkey = HOTKEY_LABELS.get(local_idx).copied().unwrap_or("");
             let preview_str = format!(
                 "{} ({}) — {}",
                 play.name.to_uppercase(),
@@ -1078,6 +1136,7 @@ fn spawn_huddle_dock_ui(
     match_state: &MatchState,
     control: &ControlState,
     cam_mode: CameraMode,
+    focus: &PlayCallFocus,
     cache: &mut PlaybookDiagramCache,
     mut images: Option<&mut Assets<Image>>,
 ) {
@@ -1112,10 +1171,10 @@ fn spawn_huddle_dock_ui(
         )
     };
     let situation = format!(
-        "{}  |  {}  |  Q{} {}",
+        "{}  |  {}  |  {} {}",
         rules.down_and_distance_label(),
         gridiron_core::format_yard_line(rules.line_of_scrimmage_yd),
-        rules.clock.quarter,
+        crate::hud::scorebug::format_quarter_badge(rules),
         crate::hud::scorebug::format_broadcast_clock(rules.clock.quarter_secs),
     );
 
@@ -1228,8 +1287,8 @@ fn spawn_huddle_dock_ui(
     commands.entity(header).add_child(cam_btn);
     commands.entity(sheet).add_child(header);
 
-    // Full-size Play cards grid (4 columns for 12 offensive plays, 3 columns for 9 defensive plays)
-    let plays: Vec<PlayDefinition> = if user_on_offense {
+    // Paginated Play cards grid (12 per page offense 4x3, 9 per page defense 3x3; [TAB / LB-RB] pages!)
+    let all_plays: Vec<PlayDefinition> = if user_on_offense {
         match_state
             .playbooks
             .scrimmage_offense()
@@ -1246,6 +1305,12 @@ fn spawn_huddle_dock_ui(
     };
 
     let cols: usize = if user_on_offense { 4 } else { 3 };
+    let page_size: usize = if user_on_offense { 12 } else { 9 };
+    let total_pages = all_plays.len().div_ceil(page_size).max(1);
+    let page = focus.page % total_pages;
+    let page_start = page * page_size;
+    let page_end = (page_start + page_size).min(all_plays.len());
+    let plays = &all_plays[page_start..page_end];
     let diag_h = if user_on_offense { 96.0 } else { 110.0 };
 
     let grid = commands
@@ -1271,17 +1336,14 @@ fn spawn_huddle_dock_ui(
         commands.entity(grid).add_child(row_node);
 
         for (col_i, play) in chunk.iter().enumerate() {
-            let idx = row_i * cols + col_i;
+            let local_idx = row_i * cols + col_i;
+            let idx = page_start + local_idx;
             let choice = if user_on_offense {
                 PlayCallChoice::OffensePlay(idx)
             } else {
                 PlayCallChoice::DefensePlay(idx)
             };
-            let is_selected = if user_on_offense {
-                match_state.offensive_play_idx % plays.len() == idx
-            } else {
-                match_state.defensive_play_idx % plays.len() == idx
-            };
+            let is_selected = idx == focus.focused_idx;
 
             let tag_color = if user_on_offense {
                 match play.category {
@@ -1315,7 +1377,7 @@ fn spawn_huddle_dock_ui(
                 .as_deref_mut()
                 .map(|imgs| get_or_generate_diagram(cache, play, user_on_offense, imgs));
 
-            let hotkey = HOTKEY_LABELS.get(idx).copied().unwrap_or("");
+            let hotkey = HOTKEY_LABELS.get(local_idx).copied().unwrap_or("");
             let sub_label = format!(
                 "{}  •  {}",
                 play.formation_name.to_uppercase(),
@@ -1567,21 +1629,78 @@ fn handle_playcall_look_around(
 
 fn handle_playcall_keyboard(
     keys: Res<ButtonInput<KeyCode>>,
+    gp: Res<GamepadFrameState>,
     match_state: Res<MatchState>,
     control: Res<ControlState>,
+    mut focus: ResMut<PlayCallFocus>,
     mut writer: MessageWriter<SelectPlayCallMessage>,
 ) {
     let possession = match_state.rules.possession;
     let user_on_offense = control.user_team.is_none_or(|t| t == possession);
+    let cols: usize = if user_on_offense { 4 } else { 3 };
+    let page_size: usize = if user_on_offense { 12 } else { 9 };
+    let max_plays = if user_on_offense {
+        match_state.playbooks.scrimmage_offense().len().max(1)
+    } else {
+        match_state.playbooks.scrimmage_defense().len().max(1)
+    };
+    let total_pages = max_plays.div_ceil(page_size).max(1);
 
-    // C: Switch live between 1st-Person QB Wrist Coach, 3rd-Person Huddle, and Coach Cam!
-    if keys.just_pressed(KeyCode::KeyC) {
+    // C or Gamepad Y: Switch live between 1st-Person QB Wrist Coach, 3rd-Person Huddle, and Coach Cam!
+    if keys.just_pressed(KeyCode::KeyC) || gp.north_just_pressed {
         writer.write(SelectPlayCallMessage(PlayCallChoice::CycleCamera));
         return;
     }
 
-    if keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter) {
+    // Tab or Gamepad LB/RB: Flip playbook page (26 offense / 15 defense plays!)
+    if keys.just_pressed(KeyCode::Tab) || gp.rb_just_pressed {
+        focus.page = (focus.page + 1) % total_pages;
+        focus.focused_idx = (focus.page * page_size).min(max_plays - 1);
+        focus.dirty = true;
+        return;
+    }
+    if gp.lb_just_pressed {
+        focus.page = (focus.page + total_pages - 1) % total_pages;
+        focus.focused_idx = (focus.page * page_size).min(max_plays - 1);
+        focus.dirty = true;
+        return;
+    }
+
+    // Grid navigation via Arrow keys or Gamepad D-pad / Left-Stick
+    let mut new_focus = focus.focused_idx.min(max_plays - 1);
+    let mut moved = false;
+    if keys.just_pressed(KeyCode::ArrowRight) || gp.nav_right {
+        new_focus = (new_focus + 1) % max_plays;
+        moved = true;
+    } else if keys.just_pressed(KeyCode::ArrowLeft) || gp.nav_left {
+        new_focus = (new_focus + max_plays - 1) % max_plays;
+        moved = true;
+    } else if keys.just_pressed(KeyCode::ArrowDown) || gp.nav_down {
+        new_focus = (new_focus + cols).min(max_plays - 1);
+        moved = true;
+    } else if keys.just_pressed(KeyCode::ArrowUp) || gp.nav_up {
+        new_focus = new_focus.saturating_sub(cols);
+        moved = true;
+    }
+    if moved {
+        focus.focused_idx = new_focus;
+        focus.page = new_focus / page_size;
+        focus.dirty = true;
+        return;
+    }
+
+    // Space / Gamepad West (X): Coach Pick; Enter / Gamepad South (A): Call focused play!
+    if keys.just_pressed(KeyCode::Space) || gp.west_just_pressed {
         writer.write(SelectPlayCallMessage(PlayCallChoice::CoachPick));
+        return;
+    }
+    if keys.just_pressed(KeyCode::Enter) || gp.south_just_pressed {
+        let choice = if user_on_offense {
+            PlayCallChoice::OffensePlay(focus.focused_idx % max_plays)
+        } else {
+            PlayCallChoice::DefensePlay(focus.focused_idx % max_plays)
+        };
+        writer.write(SelectPlayCallMessage(choice));
         return;
     }
 
@@ -1618,14 +1737,12 @@ fn handle_playcall_keyboard(
         KeyCode::Minus,
         KeyCode::Equal,
     ];
-    let max_plays = if user_on_offense {
-        match_state.playbooks.scrimmage_offense().len()
-    } else {
-        match_state.playbooks.scrimmage_defense().len()
-    };
+    let page_start = (focus.page % total_pages) * page_size;
+    let visible = (max_plays.saturating_sub(page_start)).min(page_size);
 
-    for (idx, k) in play_keys.iter().take(max_plays).enumerate() {
+    for (local_idx, k) in play_keys.iter().take(visible).enumerate() {
         if keys.just_pressed(*k) {
+            let idx = page_start + local_idx;
             let choice = if user_on_offense {
                 PlayCallChoice::OffensePlay(idx)
             } else {

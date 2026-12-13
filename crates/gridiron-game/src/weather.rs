@@ -10,6 +10,7 @@ use crate::field::{
 use crate::grass::{shell_ao_multiplier, GrassBladeMaterials};
 use crate::kicking::WindState;
 use crate::player::PlayPhase;
+use crate::settings::{GameSettings, ShadowQuality, WeatherEffectsQuality};
 
 pub struct WeatherPlugin;
 
@@ -380,7 +381,7 @@ fn handle_weather_hotkeys(
     phase: Res<State<PlayPhase>>,
     mut weather: ResMut<WorldWeatherState>,
 ) {
-    if *phase.get() == PlayPhase::MatchSetup {
+    if matches!(*phase.get(), PlayPhase::MatchSetup | PlayPhase::SeasonHub) {
         return;
     }
     if keys.just_pressed(KeyCode::F6) {
@@ -472,7 +473,10 @@ fn tick_weather_state(
     weather.snow_accumulation += (target_snow_acc - weather.snow_accumulation) * (dt * snow_rate_change).min(1.0);
 
     // Natural dynamic weather fronts during active play
-    if weather.dynamic_fronts && *phase.get() != PlayPhase::MatchSetup && p >= 1.0 {
+    if weather.dynamic_fronts
+        && !matches!(*phase.get(), PlayPhase::MatchSetup | PlayPhase::SeasonHub)
+        && p >= 1.0
+    {
         weather.next_front_timer -= dt;
         if weather.next_front_timer <= 0.0 {
             let next_k = WorldWeatherState::roll_next_front(weather.to_kind);
@@ -495,7 +499,7 @@ fn tick_weather_state(
         weather.wind_heading_rad.cos(),
         weather.wind_heading_rad.sin(),
     );
-    weather.cloud_scroll += wind_dir * eff_wind_mps * dt * 2.4;
+    weather.cloud_scroll += wind_dir * eff_wind_mps * dt * 0.3;
 
     wind.velocity = Vec3::new(wind_dir.x * eff_wind_mps, 0.0, wind_dir.y * eff_wind_mps);
     wind.mph = eff_wind_mps * 2.23694;
@@ -668,6 +672,7 @@ fn update_cloud_deck(
 fn update_atmosphere_and_lighting(
     mut commands: Commands,
     match_state: Option<Res<MatchState>>,
+    settings: Option<Res<GameSettings>>,
     weather: Res<WorldWeatherState>,
     lightning: Res<LightningState>,
     mut clear_color: ResMut<ClearColor>,
@@ -744,8 +749,11 @@ fn update_atmosphere_and_lighting(
     );
 
     // Sun / Moon directional light (inside Apex Dome: crisp shadow-free overhead arena wash!)
+    let shadows_allowed = settings
+        .as_deref()
+        .is_none_or(|s| s.shadows != ShadowQuality::Off);
     if let Ok((mut sun, mut sun_tf)) = sun_q.single_mut() {
-        sun.shadow_maps_enabled = !in_dome;
+        sun.shadow_maps_enabled = !in_dome && shadows_allowed;
         if in_dome {
             sun.illuminance = 19_500.0;
             sun.color = Color::srgb(0.96, 0.98, 1.0);
@@ -891,6 +899,7 @@ fn update_atmosphere_and_lighting(
 fn update_precipitation_and_lightning(
     time: Res<Time>,
     mut gizmos: Gizmos,
+    settings: Option<Res<GameSettings>>,
     weather: Res<WorldWeatherState>,
     wind: Res<WindState>,
     mut lightning: ResMut<LightningState>,
@@ -909,9 +918,14 @@ fn update_precipitation_and_lightning(
         TimeOfDayPreset::NightLights => 0.45, // Stadium floodlights illuminate rain & snow dramatically!
     };
 
+    let particle_scale = settings
+        .as_deref()
+        .map_or(WeatherEffectsQuality::High, |s| s.weather_effects)
+        .particle_scale();
+
     // --- 1. TOROIDAL 3D WIND-SLANTED RAIN STREAKS ---
     if cur.rain_rate > 0.02 {
-        let count = ((cur.rain_rate * 460.0) as usize).clamp(40, 480);
+        let count = ((cur.rain_rate * 460.0 * particle_scale) as usize).clamp(16, 480);
         let span_xz = 38.0;
         let span_y = 20.0;
         let fall_speed = 19.0;
@@ -951,7 +965,7 @@ fn update_precipitation_and_lightning(
 
     // --- 2. TOROIDAL 3D FLUTTERING SNOWFLAKES ---
     let active_flakes = if cur.snow_rate > 0.02 {
-        ((cur.snow_rate * 240.0) as usize).clamp(32, 240)
+        ((cur.snow_rate * 240.0 * particle_scale) as usize).clamp(12, 240)
     } else {
         0
     };

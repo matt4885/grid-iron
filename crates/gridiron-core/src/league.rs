@@ -101,9 +101,9 @@ impl RosterEntry {
         let ovr_delta = (self.overall as f32) - 82.0;
 
         a.max_speed_mps =
-            (a.max_speed_mps + ovr_delta * 0.045 + self.speed_delta).clamp(6.1, 10.6);
+            (a.max_speed_mps + ovr_delta * 0.045 + self.speed_delta).clamp(5.8, 10.35);
         a.acceleration_mps2 =
-            (a.acceleration_mps2 + ovr_delta * 0.14 + self.speed_delta * 2.2).clamp(10.5, 21.0);
+            (a.acceleration_mps2 + ovr_delta * 0.08 + self.speed_delta * 1.35).clamp(5.6, 11.4);
         a.strength = (a.strength + ovr_delta * 0.55 + self.power_delta).clamp(50.0, 99.0);
         a.agility = (a.agility + ovr_delta * 0.50 + self.speed_delta * 5.0).clamp(52.0, 99.0);
         a.throw_power = (a.throw_power + ovr_delta * 0.55 + self.power_delta * 0.7).clamp(25.0, 99.0);
@@ -400,6 +400,10 @@ impl LeagueLibrary {
 
     pub fn team_by_id(&self, id: &str) -> Option<&TeamDefinition> {
         self.teams.iter().find(|t| t.id == id)
+    }
+
+    pub fn team_index_by_id(&self, id: &str) -> Option<usize> {
+        self.teams.iter().position(|t| t.id == id)
     }
 }
 
